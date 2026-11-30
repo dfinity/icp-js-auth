@@ -1353,8 +1353,7 @@ export class AuthClient {
    * dismissed the notification or it expired, and the browser allows a push
    * that shows nothing. Apple's WebKit, which wants a notification for every
    * push, always gets `true`, and a dismissed notification is shown again,
-   * quietly, under its tag. Whether to stay quiet while a window of the app is
-   * in view is the app's own choice, made before `showNotification`.
+   * quietly, under its tag.
    *
    * `options.actions` is empty, which keeps Chrome on Android from adding its
    * own button to turn the site's notifications off. Pass the app's own

@@ -31,26 +31,7 @@ await authClient.signOut();
 
 ### Notifications while the app is in view
 
-`fetchNotificationPayload` answers what to show for a push whether or not the app is open. An app that stays quiet while one of its windows is in front checks that in its own service worker before showing:
-
-```typescript
-self.addEventListener('push', (event) => {
-  event.waitUntil(
-    (async () => {
-      const payload = await authClient.fetchNotificationPayload(event);
-      if (!payload.options.data.show) return;
-      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const isInView = windows.some(
-        (window) => window.focused && window.visibilityState === 'visible',
-      );
-      if (isInView) return;
-      await self.registration.showNotification(payload.title, { ...payload.options });
-    })(),
-  );
-});
-```
-
-Apple's WebKit expects every push to show a notification, so there an app shows it even while in view.
+To avoid notifying someone already looking at the app, decide in the canister at send time, not in the service worker. While the app's page has focus it reports to the canister every 5 seconds, and the canister skips sending to a recipient whose last report landed within the last 10 seconds.
 
 ## Documentation
 
