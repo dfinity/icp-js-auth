@@ -9,10 +9,13 @@ import type { NotShownReason, PwaNotifications } from './pwa-notifications.js';
 const DISPLAY_DEADLINE_MS = 8_000;
 
 /**
- * How long the sweep of dismissed notifications may hold up this push. It asks
- * each app with something on screen, and closing a stale one late costs little.
+ * How long the sweep of what is on screen goes on starting calls. A call already
+ * started still closes its notification when it answers.
  */
 const SWEEP_DEADLINE_MS = 2_000;
+
+/** How many calls the sweep makes at once, so a screen full of notifications cannot crowd out the push's own. */
+const SWEEP_CONCURRENCY = 4;
 
 /** What every notification tag answered here starts with. */
 const TAG_PREFIX = 'ii-notification';
@@ -272,41 +275,72 @@ const showing = (payload: NotificationPayload, show: boolean): NotificationPaylo
   options: { ...payload.options, data: { ...payload.options.data, show } },
 });
 
+/** A notification on screen, as the registration lists it. */
+type OnScreen = Awaited<
+  ReturnType<NonNullable<PushNotificationScope['registration']>['getNotifications']>
+>[number];
+
 /** Closes what is on screen under `tag`. */
-const closeTagged = async (scope: PushNotificationScope, tag: string): Promise<void> => {
-  const shown = await scope.registration?.getNotifications().catch(() => []);
-  for (const notification of shown ?? []) {
+const closeTagged = (onScreen: readonly OnScreen[], tag: string): void => {
+  for (const notification of onScreen) {
     if (notification.tag === tag) notification.close();
   }
 };
 
 /**
- * Closes the app's notifications on screen that the app has since dismissed or
- * that expired. A dismissal reaches a device only with its next wake-up, so this
- * runs on every one. Only the app's own answer closes anything: one that could
- * not be asked has said nothing about what is on screen. The notification under
- * `pushTag` is the one this push is about, which the push handles itself.
+ * Asks the app about each of its notifications on screen, since a dismissal
+ * reaches a device only with its next wake-up. Only the app's own answer marks
+ * one gone: one that could not be asked has said nothing about what is on screen.
+ * Nothing is closed until `decide` names the push's own tag, which the push
+ * handles itself; an answer that arrives after that closes its notification then.
  */
-const closeDismissed = async (
-  source: PushNotificationSource,
-  scope: PushNotificationScope,
-  pushTag: Promise<string | undefined>,
-): Promise<void> => {
-  const shown = (await scope.registration?.getNotifications()) ?? [];
-  await Promise.all(
-    shown.map(async (one) => {
-      const notification = appNotificationOf(one.data);
-      if (notification === undefined) return;
-      try {
-        const app = await appActor(source, notification.canisterId);
-        const [content] = await app._internet_identity_notification_content(notification.id);
-        if (content !== undefined && content.dismissed[0] !== true) return;
-      } catch {
-        return;
+const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnScreen[]) => {
+  const gone = new Set<OnScreen>();
+  let decided: { pushTag: string | undefined } | undefined;
+  let settled = false;
+  let isPastDeadline = false;
+
+  const ask = async (one: OnScreen): Promise<void> => {
+    const notification = appNotificationOf(one.data);
+    if (notification === undefined) return;
+    try {
+      const app = await appActor(source, notification.canisterId);
+      const [content] = await app._internet_identity_notification_content(notification.id);
+      if (content !== undefined && content.dismissed[0] !== true) return;
+    } catch {
+      return;
+    }
+    if (decided === undefined) gone.add(one);
+    else if (one.tag !== decided.pushTag) one.close();
+  };
+
+  const queue = onScreen.filter((one) => appNotificationOf(one.data) !== undefined);
+  const askInTurn = async (): Promise<void> => {
+    while (!isPastDeadline) {
+      const one = queue.shift();
+      if (one === undefined) return;
+      await ask(one);
+    }
+  };
+  const deadline = setTimeout(() => {
+    isPastDeadline = true;
+  }, SWEEP_DEADLINE_MS);
+  const asked = Promise.all(Array.from({ length: SWEEP_CONCURRENCY }, askInTurn)).finally(() => {
+    clearTimeout(deadline);
+    settled = true;
+  });
+
+  return {
+    asked,
+    isSettled: () => settled,
+    /** Closes what is known gone apart from the push's own. */
+    decide: (pushTag: string | undefined): void => {
+      decided = { pushTag };
+      for (const one of gone) {
+        if (one.tag !== pushTag) one.close();
       }
-      if (one.tag !== (await pushTag)) one.close();
-    }),
-  );
+    },
+  };
 };
 
 /** `url` where it is on this origin, resolved against it. */
@@ -327,13 +361,13 @@ const notShownReasonOf = (error: unknown): NotShownReason =>
 interface Outcome {
   /** The app's notification, or the generic one where absent. */
   shown?: { title: string; options: NotificationOptions };
-  /**
-   * The app dismissed it after Internet Identity took it. What is on screen is
-   * left alone, where the browser allows a push that shows nothing.
-   */
+  /** The app dismissed it after Internet Identity took it. */
   dismissed?: { title: string; options: NotificationOptions };
-  /** The tag of a copy of this notification on screen, which this one replaces or, dismissed, closes. */
-  closeTag?: string;
+  /**
+   * The tag of this notification, where the app answered for it. A copy on screen
+   * under it is replaced where the notification is live and closed where it is not.
+   */
+  tag?: string;
   /** Reports the notification received to the app, once it is shown. */
   received?: () => Promise<void>;
   /** Clears the entry at Internet Identity, with why it was not shown where it was not. */
@@ -376,7 +410,7 @@ async function resolvePush(
         title: 'All set',
         options: { body: 'Notifications will show up here.', tag: PROBE_TAG },
       },
-      closeTag: PROBE_TAG,
+      tag: PROBE_TAG,
       clear,
     };
   }
@@ -396,8 +430,8 @@ async function resolvePush(
   }
 
   const [shown] = content;
-  // The app dismissed it or it expired, so any copy on screen goes too.
-  if (shown === undefined) return { closeTag: tag, clear };
+  // The app dismissed it or it expired.
+  if (shown === undefined) return { tag, clear };
 
   const data: PushNotificationData = {
     canisterId: entry.canister_id.toText(),
@@ -409,13 +443,13 @@ async function resolvePush(
   if (shown.dismissed[0] === true) {
     return {
       dismissed: { title: shown.title, options: { body: shown.body, tag, data, silent: true } },
-      closeTag: tag,
+      tag,
       clear,
     };
   }
   return {
     shown: { title: shown.title, options: { body: shown.body, tag, data } },
-    closeTag: tag,
+    tag,
     received: () => app._internet_identity_notification_received(entry.id).catch(() => undefined),
     clear,
   };
@@ -429,88 +463,77 @@ interface Fetched {
 }
 
 /** What a `userVisibleOnly` subscription owes the user where nothing better can be shown. */
-const generic = async (
+const generic = (
   scope: PushNotificationScope,
+  onScreen: readonly OnScreen[],
   report?: () => Promise<unknown>,
-): Promise<Fetched> => {
-  if (!replacesByTag(scope)) await closeTagged(scope, GENERIC_TAG);
-  return {
-    payload: {
-      title: 'New notification',
-      options: replacing(scope, { tag: GENERIC_TAG, data: { show: true } }),
-    },
-    report,
-  };
+): Fetched => {
+  if (!replacesByTag(scope)) closeTagged(onScreen, GENERIC_TAG);
+  return { payload: genericPayload(scope), report };
 };
+
+const genericPayload = (scope: PushNotificationScope): NotificationPayload => ({
+  title: 'New notification',
+  options: replacing(scope, { tag: GENERIC_TAG, data: { show: true } }),
+});
 
 const globalScope = (): PushNotificationScope => globalThis as unknown as PushNotificationScope;
 
+/** `resolving` within the deadline, `undefined` past it, or `null` where it failed. */
+const resolvedWithin = (resolving: Promise<Outcome>): Promise<Outcome | undefined | null> =>
+  withinDeadline(resolving, DISPLAY_DEADLINE_MS).catch((error: unknown) => {
+    if (error instanceof SessionGoneError) throw error;
+    return null;
+  });
+
+/**
+ * One push, reconciled with what is on screen. The pushed notification is
+ * resolved under its own deadline while the app's other notifications on screen
+ * are asked about, and what to show and close is decided once it resolves, from
+ * whichever answers have arrived by then.
+ */
 async function fetchForPush(
   source: PushNotificationSource,
   event: NotificationPushEvent,
   scope: PushNotificationScope,
 ): Promise<Fetched> {
   const resolving = resolvePush(source, scope, inboxNotificationIdOf(event.data));
-  // Swept before anything is shown, and never after: on Chrome, reading what is
-  // on screen right after `showNotification` drops the new notification from the
-  // browser's record, which leaves a banner whose click does nothing. Past the
-  // deadline the sweep goes on closing under the event's `waitUntil`.
-  let swept = false;
-  const sweeping = closeDismissed(
-    source,
-    scope,
-    resolving.then(
-      ({ closeTag }) => closeTag,
-      () => undefined,
-    ),
-  )
-    .catch(() => undefined)
-    .finally(() => {
-      swept = true;
-    });
-  const [fetched] = await Promise.all([
-    fetchResolved(resolving, scope),
-    withinDeadline(sweeping, SWEEP_DEADLINE_MS),
-  ]);
-  if (swept) return fetched;
+  // Read once, before anything is shown: on Chrome, reading what is on screen
+  // right after `showNotification` drops the new notification from the browser's
+  // record, which leaves a banner whose click does nothing.
+  const onScreen: readonly OnScreen[] =
+    (await scope.registration?.getNotifications().catch(() => undefined)) ?? [];
+  const others = askAboutOnScreen(source, onScreen);
+  const outcome = await resolvedWithin(resolving);
+  others.decide(outcome?.tag);
+  const fetched = await reconcile(scope, onScreen, resolving, outcome);
+  // Later answers go on closing under the event's `waitUntil`.
+  if (others.isSettled()) return fetched;
   return {
     payload: fetched.payload,
-    report: () => Promise.all([sweeping, fetched.report?.()]),
+    report: () => Promise.all([others.asked, fetched.report?.()]),
   };
 }
 
-async function fetchResolved(
-  resolving: Promise<Outcome>,
+async function reconcile(
   scope: PushNotificationScope,
+  onScreen: readonly OnScreen[],
+  resolving: Promise<Outcome>,
+  outcome: Outcome | undefined | null,
 ): Promise<Fetched> {
-  try {
-    const outcome = await withinDeadline(resolving, DISPLAY_DEADLINE_MS);
+  if (outcome === null) return generic(scope, onScreen);
+  if (outcome === undefined) {
+    // The late answer is never shown; its entry is cleared as undeliverable.
+    return generic(scope, onScreen, async () => {
+      const late = await resolving;
+      await late.clear?.(late.shown === undefined ? late.notShown : { PayloadUnreachable: null });
+    });
+  }
 
-    if (outcome === undefined) {
-      // The late answer is never shown; its entry is cleared as undeliverable.
-      return await generic(scope, async () => {
-        const late = await resolving;
-        await late.clear?.(late.shown === undefined ? late.notShown : { PayloadUnreachable: null });
-      });
-    }
-
-    const { shown, dismissed, received, clear } = outcome;
-    if (dismissed !== undefined) {
-      // Where the tag is honoured, a copy on screen stays as it is and the push
-      // shows nothing. Apple's WebKit wants a notification for every push, so
-      // there the copy is shown again, quietly, as it was.
-      if (replacesByTag(scope)) return { payload: showing(dismissed, false), report: clear };
-      if (outcome.closeTag !== undefined) await closeTagged(scope, outcome.closeTag);
-      return { payload: showing(dismissed, true), report: clear };
-    }
-    // Gone from the canister (an earlier library, or expired) is closed everywhere;
-    // one being replaced only where the tag is ignored.
-    if (outcome.closeTag !== undefined && (shown === undefined || !replacesByTag(scope))) {
-      await closeTagged(scope, outcome.closeTag);
-    }
-    if (shown === undefined) {
-      return await generic(scope, clear === undefined ? undefined : () => clear(outcome.notShown));
-    }
+  const { shown, dismissed, tag, received, clear } = outcome;
+  if (shown !== undefined) {
+    // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
+    if (!replacesByTag(scope) && tag !== undefined) closeTagged(onScreen, tag);
     // The app in view on this device needs no notification about itself, where
     // the browser allows a push that shows nothing. Not shown, so not received.
     const inView = replacesByTag(scope) && (await isAppInView(scope));
@@ -519,10 +542,25 @@ async function fetchResolved(
       payload: showing(payload, !inView),
       report: inView ? clear : () => Promise.all([received?.(), clear?.()]),
     };
-  } catch (error) {
-    if (error instanceof SessionGoneError) throw error;
-    return generic(scope);
   }
+  // The app could not be asked, or the entry is gone: nothing of the app's to go on.
+  if (tag === undefined) {
+    return generic(
+      scope,
+      onScreen,
+      clear === undefined ? undefined : () => clear(outcome.notShown),
+    );
+  }
+
+  // Dismissed or expired: its copy goes and nothing is shown. Apple's WebKit
+  // wants a notification for every push, so there the dismissed one is shown
+  // again, quietly, and an expired one gets the generic notification.
+  closeTagged(onScreen, tag);
+  if (!replacesByTag(scope)) {
+    if (dismissed !== undefined) return { payload: showing(dismissed, true), report: clear };
+    return generic(scope, onScreen, clear);
+  }
+  return { payload: showing(dismissed ?? genericPayload(scope), false), report: clear };
 }
 
 /**
