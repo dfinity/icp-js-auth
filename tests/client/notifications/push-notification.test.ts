@@ -343,7 +343,13 @@ describe('fetchPushNotification', () => {
 
     it("answers the app's notification with the tag and the data its canister sent", async () => {
       const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: ['/inbox'], metadata: ['user-42'], dismissed: [] },
+        {
+          title: 'Hi',
+          body: 'There',
+          url: ['/inbox'],
+          metadata: [[['user', { Text: 'user-42' }]]],
+          dismissed: [],
+        },
       ]);
       const { scope } = fakeScope();
 
@@ -361,11 +367,106 @@ describe('fetchPushNotification', () => {
           canisterId: 'aaaaa-aa',
           id: '5',
           url: 'https://app.example.com/inbox',
-          metadata: 'user-42',
+          metadata: { user: 'user-42' },
           show: true,
         },
         renotify: true,
         actions: [],
+      });
+    });
+
+    it.each([
+      ['text as a string', { Text: 'user-42' }, 'user-42'],
+      ['a natural number as a bigint', { Nat: BigInt(42) }, BigInt(42)],
+      ['an integer as a bigint', { Int: BigInt(-42) }, BigInt(-42)],
+      ['a blob as bytes', { Blob: new Uint8Array([1, 2, 3]) }, new Uint8Array([1, 2, 3])],
+      ['an array as an array', { Array: [{ Text: 'a' }, { Nat: BigInt(1) }] }, ['a', BigInt(1)]],
+      [
+        'a map as an object',
+        {
+          Map: [
+            ['name', { Text: 'a' }],
+            ['count', { Int: BigInt(1) }],
+          ],
+        },
+        { name: 'a', count: BigInt(1) },
+      ],
+    ])('passes metadata %s', async (_kind, value, expected) => {
+      const { inbox } = fakeApp([
+        { title: 'Hi', body: 'There', url: [], metadata: [[['entry', value]]], dismissed: [] },
+      ]);
+      const { scope } = fakeScope();
+
+      const notification = await fetchAndSettle(
+        source(async () => inbox),
+        push({ inbox_notification_id: 3 }),
+        scope,
+      );
+
+      expect(notification.options.data.metadata).toEqual({ entry: expected });
+    });
+
+    it('decodes nested metadata from the candid the canister answers', async () => {
+      const { inbox } = fakeApp([]);
+      const { scope } = fakeScope();
+      const content = vi.fn(async () => {
+        const [factory] = vi.mocked(Actor.createActor).mock.calls[0];
+        const service = factory({ IDL }) as IDL.ServiceClass;
+        const [, query] = service._fields.find(
+          ([name]) => name === '_internet_identity_notification_content',
+        ) as [string, IDL.FuncClass];
+        return IDL.decode(
+          query.retTypes,
+          IDL.encode(query.retTypes, [
+            [
+              {
+                title: 'Hi',
+                body: 'There',
+                url: [],
+                metadata: [
+                  [
+                    ['kind', { Text: 'message' }],
+                    [
+                      'thread',
+                      {
+                        Map: [
+                          ['id', { Nat: BigInt(7) }],
+                          ['offset', { Int: BigInt(-3) }],
+                          ['key', { Blob: new Uint8Array([9, 8]) }],
+                          [
+                            'tags',
+                            { Array: [{ Text: 'a' }, { Map: [['b', { Nat: BigInt(2) }]] }] },
+                          ],
+                        ],
+                      },
+                    ],
+                  ],
+                ],
+                dismissed: [],
+              },
+            ],
+          ]),
+        )[0];
+      });
+      vi.mocked(Actor.createActor).mockReturnValue({
+        _internet_identity_notification_content: content,
+        _internet_identity_notification_received: vi.fn(async () => undefined),
+      } as never);
+
+      const notification = await fetchAndSettle(
+        source(async () => inbox),
+        push({ inbox_notification_id: 3 }),
+        scope,
+      );
+
+      expect(notification.options.data.metadata).toEqual({
+        kind: 'message',
+        thread: {
+          id: BigInt(7),
+          offset: BigInt(-3),
+          key: new Uint8Array([9, 8]),
+          tags: ['a', { b: BigInt(2) }],
+        },
       });
     });
 
@@ -483,12 +584,11 @@ describe('fetchPushNotification', () => {
                 title: IDL.Text,
                 body: IDL.Text,
                 url: IDL.Opt(IDL.Text),
-                metadata: IDL.Opt(IDL.Text),
                 dismissed: IDL.Bool,
               }),
             ),
           ],
-          [[{ title: 'Hi', body: 'There', url: [], metadata: [], dismissed: true }]],
+          [[{ title: 'Hi', body: 'There', url: [], dismissed: true }]],
         );
         return IDL.decode(query.retTypes, reply)[0];
       });

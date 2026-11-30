@@ -25,6 +25,18 @@ export interface NotificationPushEvent {
 }
 
 /**
+ * One value of a notification's metadata, as the app's canister attached it:
+ * text as a string, a natural number or integer as a bigint, a blob as bytes,
+ * an array as an array and a map as an object.
+ */
+export type NotificationMetadataValue =
+  | string
+  | bigint
+  | Uint8Array
+  | NotificationMetadataValue[]
+  | { [key: string]: NotificationMetadataValue };
+
+/**
  * What the app's canister sent for a notification, carried in the options'
  * `data` for the app's own `notificationclick` handler.
  */
@@ -35,8 +47,11 @@ export interface PushNotificationData {
   id: string;
   /** Where a click should go, where the canister named a URL on this origin. */
   url?: string;
-  /** App-defined data the canister attached, for the app's own service worker. */
-  metadata?: string;
+  /**
+   * App-defined data the canister attached as an ICRC-3 map, for the app's own
+   * service worker: each key of the map is a key of this object.
+   */
+  metadata?: { [key: string]: NotificationMetadataValue };
   /**
    * Whether to show it. `false` where the app dismissed it or a window of the
    * app has focus on this device, and the browser allows a push that shows
@@ -89,12 +104,21 @@ export interface PushNotificationScope {
   };
 }
 
+/** An ICRC-3 value, as candid decodes it. */
+type Value =
+  | { Blob: Uint8Array }
+  | { Text: string }
+  | { Nat: bigint }
+  | { Int: bigint }
+  | { Array: Value[] }
+  | { Map: [string, Value][] };
+
 /** A notification's text, as the app's canister answers for it. */
 interface NotificationContent {
   title: string;
   body: string;
   url: [] | [string];
-  metadata: [] | [string];
+  metadata: [] | [[string, Value][]];
   /** Absent from a canister on a library that predates dismissals it keeps. */
   dismissed: [] | [boolean];
 }
@@ -107,8 +131,19 @@ interface AppNotificationService {
 }
 
 /** The identity-notification library's endpoints on the app's canister. */
-const appIdlFactory: IDL.InterfaceFactory = () =>
-  IDL.Service({
+const appIdlFactory: IDL.InterfaceFactory = () => {
+  const Value = IDL.Rec();
+  Value.fill(
+    IDL.Variant({
+      Blob: IDL.Vec(IDL.Nat8),
+      Text: IDL.Text,
+      Nat: IDL.Nat,
+      Int: IDL.Int,
+      Array: IDL.Vec(Value),
+      Map: IDL.Vec(IDL.Tuple(IDL.Text, Value)),
+    }),
+  );
+  return IDL.Service({
     _internet_identity_notification_content: IDL.Func(
       [IDL.Nat64],
       [
@@ -117,7 +152,7 @@ const appIdlFactory: IDL.InterfaceFactory = () =>
             title: IDL.Text,
             body: IDL.Text,
             url: IDL.Opt(IDL.Text),
-            metadata: IDL.Opt(IDL.Text),
+            metadata: IDL.Opt(IDL.Vec(IDL.Tuple(IDL.Text, Value))),
             dismissed: IDL.Opt(IDL.Bool),
           }),
         ),
@@ -127,6 +162,19 @@ const appIdlFactory: IDL.InterfaceFactory = () =>
     _internet_identity_notification_received: IDL.Func([IDL.Nat64], [], []),
     _internet_identity_notification_opened: IDL.Func([IDL.Nat64], [], []),
   });
+};
+
+const metadataOf = (entries: [string, Value][]): { [key: string]: NotificationMetadataValue } =>
+  Object.fromEntries(entries.map(([key, value]) => [key, metadataValueOf(value)]));
+
+const metadataValueOf = (value: Value): NotificationMetadataValue => {
+  if ('Text' in value) return value.Text;
+  if ('Nat' in value) return value.Nat;
+  if ('Int' in value) return value.Int;
+  if ('Blob' in value) return value.Blob;
+  if ('Array' in value) return value.Array.map(metadataValueOf);
+  return metadataOf(value.Map);
+};
 
 const appActor = async (
   source: PushNotificationSource,
@@ -306,7 +354,7 @@ async function resolvePush(
     canisterId: entry.canister_id.toText(),
     id: entry.id.toString(),
     url: sameOriginUrl(shown.url[0], scope.location.origin),
-    metadata: shown.metadata[0],
+    metadata: shown.metadata[0] === undefined ? undefined : metadataOf(shown.metadata[0]),
     show: true,
   };
   if (shown.dismissed[0] === true) {
