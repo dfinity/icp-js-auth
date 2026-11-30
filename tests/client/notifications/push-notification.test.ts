@@ -46,7 +46,7 @@ const SAFARI =
 const CHROME =
   'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
 
-function fakeScope(userAgent = CHROME, focused = false) {
+function fakeScope(userAgent = CHROME) {
   const getNotifications = vi.fn(
     async (): Promise<{ tag: string; data?: unknown; close(): void }[]> => [],
   );
@@ -55,7 +55,6 @@ function fakeScope(userAgent = CHROME, focused = false) {
       location: { origin: 'https://app.example.com' },
       navigator: { userAgent },
       registration: { getNotifications },
-      clients: { matchAll: vi.fn(async () => [{ focused }]) },
     },
     getNotifications,
   };
@@ -611,37 +610,25 @@ describe('fetchPushNotification', () => {
       expect(payload.options.data.show).toBe(false);
     });
 
-    it('shows nothing while a window of the app has focus here, where the browser allows it', async () => {
+    it('shows a live notification and reports it received while a window of the app has focus', async () => {
       const { inbox, received, remove } = fakeApp([
         { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
       ]);
-      const { scope } = fakeScope(CHROME, true);
+      const { scope } = fakeScope(CHROME);
+      const matchAll = vi.fn(async () => [{ focused: true, visibilityState: 'visible' }]);
+      const inView = { ...scope, clients: { matchAll } };
 
       const notification = await fetchAndSettle(
         source(async () => inbox),
         push({ inbox_notification_id: 3 }),
-        scope,
+        inView,
       );
       await notification.settled();
 
-      expect(notification.options.data.show).toBe(false);
-      expect(received).not.toHaveBeenCalled();
-      removeOf(remove, 3);
-    });
-
-    it("shows it while the app has focus in Apple's WebKit, which wants a notification for every push", async () => {
-      const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
-      ]);
-      const { scope } = fakeScope(SAFARI, true);
-
-      const notification = await fetchAndSettle(
-        source(async () => inbox),
-        push({ inbox_notification_id: 3 }),
-        scope,
-      );
-
       expect(notification.options.data.show).toBe(true);
+      expect(matchAll).not.toHaveBeenCalled();
+      expect(received).toHaveBeenCalledWith(BigInt(5));
+      removeOf(remove, 3);
     });
 
     it('reports it received and clears the entry as it resolves, under waitUntil', async () => {

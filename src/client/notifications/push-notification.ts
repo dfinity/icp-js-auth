@@ -62,9 +62,8 @@ export interface PushNotificationData {
    */
   metadata?: { [key: string]: NotificationMetadataValue };
   /**
-   * Whether to show it. `false` where the app dismissed it or a window of the
-   * app has focus on this device, and the browser allows a push that shows
-   * nothing: a notification is for when the app is not in view.
+   * Whether to show it. `false` where the app dismissed it or it expired, and
+   * the browser allows a push that shows nothing.
    */
   show: boolean;
 }
@@ -106,10 +105,6 @@ export interface PushNotificationScope {
   /** Absent outside a service worker, where nothing on screen can be closed. */
   readonly registration?: {
     getNotifications(): Promise<{ readonly tag: string; readonly data?: unknown; close(): void }[]>;
-  };
-  /** Absent outside a service worker, where no window of the app is in view. */
-  readonly clients?: {
-    matchAll(options: { type: 'window' }): Promise<readonly { readonly focused: boolean }[]>;
   };
 }
 
@@ -262,12 +257,6 @@ const replacing = (
   options: NotificationOptions,
 ): NotificationPayload['options'] =>
   replacesByTag(scope) ? { ...options, renotify: true } : options;
-
-/** Whether a window of the app has focus on this device. */
-const isAppInView = async (scope: PushNotificationScope): Promise<boolean> => {
-  const windows = await scope.clients?.matchAll({ type: 'window' }).catch(() => []);
-  return (windows ?? []).some((window) => window.focused);
-};
 
 /** The payload with its data's `show` set. */
 const showing = (payload: NotificationPayload, show: boolean): NotificationPayload => ({
@@ -506,7 +495,7 @@ async function fetchForPush(
   const others = askAboutOnScreen(source, onScreen);
   const outcome = await resolvedWithin(resolving);
   others.decide(outcome?.tag);
-  const fetched = await reconcile(scope, onScreen, resolving, outcome);
+  const fetched = reconcile(scope, onScreen, resolving, outcome);
   // Later answers go on closing under the event's `waitUntil`.
   if (others.isSettled()) return fetched;
   return {
@@ -515,12 +504,12 @@ async function fetchForPush(
   };
 }
 
-async function reconcile(
+function reconcile(
   scope: PushNotificationScope,
   onScreen: readonly OnScreen[],
   resolving: Promise<Outcome>,
   outcome: Outcome | undefined | null,
-): Promise<Fetched> {
+): Fetched {
   if (outcome === null) return generic(scope, onScreen);
   if (outcome === undefined) {
     // The late answer is never shown; its entry is cleared as undeliverable.
@@ -534,13 +523,9 @@ async function reconcile(
   if (shown !== undefined) {
     // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
     if (!replacesByTag(scope) && tag !== undefined) closeTagged(onScreen, tag);
-    // The app in view on this device needs no notification about itself, where
-    // the browser allows a push that shows nothing. Not shown, so not received.
-    const inView = replacesByTag(scope) && (await isAppInView(scope));
-    const payload = { title: shown.title, options: replacing(scope, shown.options) };
     return {
-      payload: showing(payload, !inView),
-      report: inView ? clear : () => Promise.all([received?.(), clear?.()]),
+      payload: showing({ title: shown.title, options: replacing(scope, shown.options) }, true),
+      report: () => Promise.all([received?.(), clear?.()]),
     };
   }
   // The app could not be asked, or the entry is gone: nothing of the app's to go on.
