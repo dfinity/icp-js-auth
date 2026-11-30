@@ -8,6 +8,12 @@ import type { NotShownReason, PwaNotifications } from './pwa-notifications.js';
 /** How long resolving a push may take before the generic notification is answered instead. */
 const DISPLAY_DEADLINE_MS = 8_000;
 
+/**
+ * How long the sweep of dismissed notifications may hold up this push. It asks
+ * each app with something on screen, and closing a stale one late costs little.
+ */
+const SWEEP_DEADLINE_MS = 2_000;
+
 /** What every notification tag answered here starts with. */
 const TAG_PREFIX = 'ii-notification';
 
@@ -96,7 +102,7 @@ export interface PushNotificationScope {
   readonly navigator?: { readonly userAgent: string };
   /** Absent outside a service worker, where nothing on screen can be closed. */
   readonly registration?: {
-    getNotifications(): Promise<{ readonly tag: string; close(): void }[]>;
+    getNotifications(): Promise<{ readonly tag: string; readonly data?: unknown; close(): void }[]>;
   };
   /** Absent outside a service worker, where no window of the app is in view. */
   readonly clients?: {
@@ -188,6 +194,20 @@ const appActor = async (
     canisterId,
   });
 
+/** The app's notification a notification's data names, or `undefined` where the data is not one this library put there. */
+const appNotificationOf = (data: unknown): { canisterId: Principal; id: bigint } | undefined => {
+  if (data === null || typeof data !== 'object') return undefined;
+  const { canisterId, id } = data as Record<string, unknown>;
+  if (typeof canisterId !== 'string' || typeof id !== 'string' || !/^\d+$/.test(id)) {
+    return undefined;
+  }
+  try {
+    return { canisterId: Principal.fromText(canisterId), id: BigInt(id) };
+  } catch {
+    return undefined;
+  }
+};
+
 /** `work`'s result, or `undefined` where it takes longer than `deadlineMs`. */
 const withinDeadline = async <T>(work: Promise<T>, deadlineMs: number): Promise<T | undefined> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -258,6 +278,35 @@ const closeTagged = async (scope: PushNotificationScope, tag: string): Promise<v
   for (const notification of shown ?? []) {
     if (notification.tag === tag) notification.close();
   }
+};
+
+/**
+ * Closes the app's notifications on screen that the app has since dismissed or
+ * that expired. A dismissal reaches a device only with its next wake-up, so this
+ * runs on every one. Only the app's own answer closes anything: one that could
+ * not be asked has said nothing about what is on screen. The notification under
+ * `pushTag` is the one this push is about, which the push handles itself.
+ */
+const closeDismissed = async (
+  source: PushNotificationSource,
+  scope: PushNotificationScope,
+  pushTag: Promise<string | undefined>,
+): Promise<void> => {
+  const shown = (await scope.registration?.getNotifications()) ?? [];
+  await Promise.all(
+    shown.map(async (one) => {
+      const notification = appNotificationOf(one.data);
+      if (notification === undefined) return;
+      try {
+        const app = await appActor(source, notification.canisterId);
+        const [content] = await app._internet_identity_notification_content(notification.id);
+        if (content !== undefined && content.dismissed[0] !== true) return;
+      } catch {
+        return;
+      }
+      if (one.tag !== (await pushTag)) one.close();
+    }),
+  );
 };
 
 /** `url` where it is on this origin, resolved against it. */
@@ -401,8 +450,40 @@ async function fetchForPush(
   event: NotificationPushEvent,
   scope: PushNotificationScope,
 ): Promise<Fetched> {
+  const resolving = resolvePush(source, scope, inboxNotificationIdOf(event.data));
+  // Swept before anything is shown, and never after: on Chrome, reading what is
+  // on screen right after `showNotification` drops the new notification from the
+  // browser's record, which leaves a banner whose click does nothing. Past the
+  // deadline the sweep goes on closing under the event's `waitUntil`.
+  let swept = false;
+  const sweeping = closeDismissed(
+    source,
+    scope,
+    resolving.then(
+      ({ closeTag }) => closeTag,
+      () => undefined,
+    ),
+  )
+    .catch(() => undefined)
+    .finally(() => {
+      swept = true;
+    });
+  const [fetched] = await Promise.all([
+    fetchResolved(resolving, scope),
+    withinDeadline(sweeping, SWEEP_DEADLINE_MS),
+  ]);
+  if (swept) return fetched;
+  return {
+    payload: fetched.payload,
+    report: () => Promise.all([sweeping, fetched.report?.()]),
+  };
+}
+
+async function fetchResolved(
+  resolving: Promise<Outcome>,
+  scope: PushNotificationScope,
+): Promise<Fetched> {
   try {
-    const resolving = resolvePush(source, scope, inboxNotificationIdOf(event.data));
     const outcome = await withinDeadline(resolving, DISPLAY_DEADLINE_MS);
 
     if (outcome === undefined) {
@@ -468,26 +549,12 @@ export async function fetchPushNotificationPayload(
   return { title: payload.title, options: { ...payload.options, actions: [] } };
 }
 
-/** The app's notification a click names, or `undefined` where its data is not one this library put there. */
-const clickedOf = (data: unknown): { canisterId: Principal; id: bigint } | undefined => {
-  if (data === null || typeof data !== 'object') return undefined;
-  const { canisterId, id } = data as Record<string, unknown>;
-  if (typeof canisterId !== 'string' || typeof id !== 'string' || !/^\d+$/.test(id)) {
-    return undefined;
-  }
-  try {
-    return { canisterId: Principal.fromText(canisterId), id: BigInt(id) };
-  } catch {
-    return undefined;
-  }
-};
-
 /** See {@link AuthClient.markNotificationOpened}. A failed report is dropped. */
 export async function markPushNotificationOpened(
   source: PushNotificationSource,
   event: NotificationClickEvent,
 ): Promise<void> {
-  const clicked = clickedOf(event.notification.data);
+  const clicked = appNotificationOf(event.notification.data);
   if (clicked === undefined) return;
   try {
     const app = await appActor(source, clicked.canisterId);
