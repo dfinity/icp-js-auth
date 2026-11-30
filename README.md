@@ -29,10 +29,6 @@ console.log('Signed in as', identity.getPrincipal().toText());
 await authClient.signOut();
 ```
 
-### Notifications while the app is in view
-
-To avoid notifying someone already looking at the app, decide in the canister at send time, not in the service worker. While the app's page has focus it reports to the canister every 5 seconds, and the canister skips sending to a recipient whose last report landed within the last 10 seconds.
-
 ## Documentation
 
 - [Guides](https://docs.internetcomputer.org/guides/authentication/internet-identity/): project setup, identity attributes, one-click sign-in, enterprise SSO, and shared sessions across subdomains.

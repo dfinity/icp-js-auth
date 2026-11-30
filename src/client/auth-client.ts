@@ -1355,6 +1355,12 @@ export class AuthClient {
    * push, always gets `true`, and a dismissed notification is shown again,
    * quietly, under its tag.
    *
+   * To avoid notifying someone already reading a conversation, the app decides
+   * in its canister at send time, not in the service worker. The page reports
+   * which conversation is open every 5 seconds while it is visible, focused and
+   * had user input in the last 60 seconds, and the canister skips sending for
+   * that conversation to a recipient reported within the last 10 seconds.
+   *
    * `options.actions` is empty, which keeps Chrome on Android from adding its
    * own button to turn the site's notifications off. Pass the app's own
    * actions after the payload's options to replace it.
