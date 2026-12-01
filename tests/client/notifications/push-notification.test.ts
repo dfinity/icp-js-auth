@@ -184,7 +184,7 @@ describe('fetchPushNotification', () => {
     await notification.settled();
 
     expect(close).not.toHaveBeenCalled();
-    expect(notification.options.data.show).toBe(false);
+    expect(notification.options.data.dismissed).toBe(true);
   });
 
   it("answers the generic notification in Apple's WebKit where nothing is on screen", async () => {
@@ -197,7 +197,7 @@ describe('fetchPushNotification', () => {
     );
 
     expect(notification).toMatchObject(GENERIC);
-    expect(notification.options.data.show).toBe(true);
+    expect(notification.options.data.dismissed).toBe(false);
   });
 
   it('starts the display deadline with resolution, not once the screen is read', async () => {
@@ -301,7 +301,7 @@ describe('fetchPushNotification', () => {
     expect(notification.options).toEqual({
       body: 'Notifications will show up here.',
       tag: 'ii-notification:probe',
-      data: { show: true },
+      data: { dismissed: false },
       renotify: true,
       actions: [],
     });
@@ -378,7 +378,7 @@ describe('fetchPushNotification', () => {
           id: '5',
           url: 'https://app.example.com/inbox',
           metadata: { user: 'user-42' },
-          show: true,
+          dismissed: false,
         },
         renotify: true,
         actions: [],
@@ -542,7 +542,7 @@ describe('fetchPushNotification', () => {
         canisterId: 'aaaaa-aa',
         id: '5',
         url: 'https://app.example.com/inbox',
-        show: true,
+        dismissed: false,
       });
       expect(notification.options.data.metadata).toBeUndefined();
     });
@@ -565,7 +565,7 @@ describe('fetchPushNotification', () => {
       );
       await Promise.all(event.held);
 
-      expect(payload.options.data.show).toBe(false);
+      expect(payload.options.data.dismissed).toBe(true);
       expect(close).toHaveBeenCalled();
       expect(received).not.toHaveBeenCalled();
       removeOf(remove, 3);
@@ -592,7 +592,7 @@ describe('fetchPushNotification', () => {
         body: 'There',
         tag: 'ii-notification:aaaaa-aa:5',
         silent: true,
-        data: { show: true },
+        data: { dismissed: false },
       });
       expect(received).not.toHaveBeenCalled();
     });
@@ -632,7 +632,7 @@ describe('fetchPushNotification', () => {
         scope,
       );
 
-      expect(payload.options.data.show).toBe(false);
+      expect(payload.options.data.dismissed).toBe(true);
     });
 
     it('shows a live notification and reports it received while a window of the app has focus', async () => {
@@ -650,7 +650,7 @@ describe('fetchPushNotification', () => {
       );
       await notification.settled();
 
-      expect(notification.options.data.show).toBe(true);
+      expect(notification.options.data.dismissed).toBe(false);
       expect(matchAll).not.toHaveBeenCalled();
       expect(received).toHaveBeenCalledWith(BigInt(5));
       removeOf(remove, 3);
@@ -751,7 +751,7 @@ describe('fetchPushNotification', () => {
 
       expect(close).toHaveBeenCalled();
       expect(notification).toMatchObject(GENERIC);
-      expect(notification.options.data.show).toBe(false);
+      expect(notification.options.data.dismissed).toBe(true);
       removeOf(remove, 3);
     });
 
@@ -769,7 +769,7 @@ describe('fetchPushNotification', () => {
       await notification.settled();
 
       expect(close).not.toHaveBeenCalled();
-      expect(notification.options.data.show).toBe(false);
+      expect(notification.options.data.dismissed).toBe(true);
       removeOf(remove, 3);
     });
 
@@ -784,7 +784,7 @@ describe('fetchPushNotification', () => {
       );
 
       expect(notification).toMatchObject(GENERIC);
-      expect(notification.options.data.show).toBe(true);
+      expect(notification.options.data.dismissed).toBe(false);
     });
 
     it('never shows an answer that arrives after the deadline, and clears it as unreachable', async () => {
@@ -855,7 +855,7 @@ describe('fetchPushNotification', () => {
 
       const onScreen = (id: string) => ({
         tag: `ii-notification:aaaaa-aa:${id}`,
-        data: { canisterId: 'aaaaa-aa', id, show: true },
+        data: { canisterId: 'aaaaa-aa', id, dismissed: false },
         close: vi.fn(),
       });
 
@@ -929,7 +929,7 @@ describe('fetchPushNotification', () => {
         expect(older.close).toHaveBeenCalled();
         expect(own.close).toHaveBeenCalled();
         expect(newest.close).not.toHaveBeenCalled();
-        expect(notification.options.data.show).toBe(false);
+        expect(notification.options.data.dismissed).toBe(true);
       });
 
       it("keeps the last copy on screen in Apple's WebKit where an answer that arrives later finds it gone", async () => {
@@ -952,7 +952,7 @@ describe('fetchPushNotification', () => {
           scope,
         );
         expect(own.close).toHaveBeenCalled();
-        expect(notification.options.data.show).toBe(false);
+        expect(notification.options.data.dismissed).toBe(true);
 
         answer([]);
         await notification.settled();
@@ -1069,7 +1069,7 @@ describe('fetchPushNotification', () => {
           scope,
         );
         expect(notification.title).toBe('Hi');
-        expect(notification.options.data.show).toBe(true);
+        expect(notification.options.data.dismissed).toBe(false);
         // The push's own, and four of the twenty on screen.
         expect(content).toHaveBeenCalledTimes(5);
 
@@ -1098,7 +1098,7 @@ describe('fetchPushNotification', () => {
 
         expect(own.close).toHaveBeenCalled();
         expect(live.close).not.toHaveBeenCalled();
-        expect(notification.options).toMatchObject({ silent: true, data: { show: true } });
+        expect(notification.options).toMatchObject({ silent: true, data: { dismissed: false } });
       });
 
       it('decides on the pushed notification without an answer that arrives later, which still closes its own', async () => {
@@ -1119,12 +1119,12 @@ describe('fetchPushNotification', () => {
           push({ inbox_notification_id: 3 }),
           scope,
         );
-        expect(notification.options.data.show).toBe(false);
+        expect(notification.options.data.dismissed).toBe(true);
 
         answer([]);
         await notification.settled();
         expect(slow.close).toHaveBeenCalled();
-        expect(notification.options.data.show).toBe(false);
+        expect(notification.options.data.dismissed).toBe(true);
       });
     });
   });

@@ -62,11 +62,11 @@ export interface PushNotificationData {
    */
   metadata?: { [key: string]: NotificationMetadataValue };
   /**
-   * Whether to show it. `false` where the app dismissed it or it expired, and
-   * the browser allows a push that shows nothing. In Apple's WebKit, `false`
-   * only where another notification stays on screen.
+   * Whether the app dismissed it or it expired, so nothing is shown. `true`
+   * only where the browser allows a push that shows nothing. In Apple's WebKit,
+   * `true` only where another notification stays on screen.
    */
-  show: boolean;
+  dismissed: boolean;
 }
 
 /** What to show for one push. */
@@ -260,10 +260,10 @@ const replacing = (
 ): NotificationPayload['options'] =>
   replacesByTag(scope) ? { ...options, renotify: true } : options;
 
-/** The payload with its data's `show` set. */
-const showing = (payload: NotificationPayload, show: boolean): NotificationPayload => ({
+/** The payload with its data's `dismissed` set. */
+const marked = (payload: NotificationPayload, dismissed: boolean): NotificationPayload => ({
   title: payload.title,
-  options: { ...payload.options, data: { ...payload.options.data, show } },
+  options: { ...payload.options, data: { ...payload.options.data, dismissed } },
 });
 
 /** A notification on screen, as the registration lists it. */
@@ -455,7 +455,7 @@ async function resolvePush(
     id: entry.id.toString(),
     url: sameOriginUrl(shown.url[0], scope.location.origin),
     metadata: shown.metadata[0] === undefined ? undefined : metadataOf(shown.metadata[0]),
-    show: true,
+    dismissed: false,
   };
   const body = shown.body[0] === undefined ? {} : { body: shown.body[0] };
   if (shown.dismissed[0] === true) {
@@ -485,7 +485,7 @@ type Reconciled = Fetched & Omit<Decision, 'pushTag'>;
 
 const genericPayload = (scope: PushNotificationScope): NotificationPayload => ({
   title: 'New notification',
-  options: replacing(scope, { tag: GENERIC_TAG, data: { show: true } }),
+  options: replacing(scope, { tag: GENERIC_TAG, data: { dismissed: false } }),
 });
 
 const globalScope = (): PushNotificationScope => globalThis as unknown as PushNotificationScope;
@@ -542,7 +542,7 @@ function reconcile(
   // notification is shown only where nothing is on screen.
   const nothingToShow = (closesOwn: boolean, report?: () => Promise<unknown>): Reconciled =>
     isAppleWebKit && onScreen.length > 0
-      ? { payload: showing(genericPayload(scope), false), report, closesOwn, isKeepingOne: true }
+      ? { payload: marked(genericPayload(scope), true), report, closesOwn, isKeepingOne: true }
       : { payload: genericPayload(scope), report, closesOwn, isKeepingOne: false };
 
   if (outcome === null) return nothingToShow(false);
@@ -557,7 +557,7 @@ function reconcile(
   const { shown, dismissed, tag, received, clear } = outcome;
   if (shown !== undefined) {
     return {
-      payload: showing({ title: shown.title, options: replacing(scope, shown.options) }, true),
+      payload: marked({ title: shown.title, options: replacing(scope, shown.options) }, false),
       report: () => Promise.all([received?.(), clear?.()]),
       // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
       closesOwn: isAppleWebKit,
@@ -574,7 +574,7 @@ function reconcile(
   if (isAppleWebKit) {
     if (dismissed !== undefined) {
       return {
-        payload: showing(dismissed, true),
+        payload: marked(dismissed, false),
         report: clear,
         closesOwn: true,
         isKeepingOne: false,
@@ -583,7 +583,7 @@ function reconcile(
     return nothingToShow(true, clear);
   }
   return {
-    payload: showing(dismissed ?? genericPayload(scope), false),
+    payload: marked(dismissed ?? genericPayload(scope), true),
     report: clear,
     closesOwn: true,
     isKeepingOne: false,
