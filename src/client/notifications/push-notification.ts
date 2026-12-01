@@ -63,7 +63,8 @@ export interface PushNotificationData {
   metadata?: { [key: string]: NotificationMetadataValue };
   /**
    * Whether to show it. `false` where the app dismissed it or it expired, and
-   * the browser allows a push that shows nothing.
+   * the browser allows a push that shows nothing. In Apple's WebKit, `false`
+   * only where another notification stays on screen.
    */
   show: boolean;
 }
@@ -270,28 +271,54 @@ type OnScreen = Awaited<
   ReturnType<NonNullable<PushNotificationScope['registration']>['getNotifications']>
 >[number];
 
-/** Closes what is on screen under `tag`. */
-const closeTagged = (onScreen: readonly OnScreen[], tag: string): void => {
-  for (const notification of onScreen) {
-    if (notification.tag === tag) notification.close();
-  }
+/**
+ * The app's notification one on screen names, where it carries this library's
+ * own tag for it. An app's notification with data of the same shape under a tag
+ * of its own is not one of these.
+ */
+const sweptOf = (one: OnScreen): { canisterId: Principal; id: bigint } | undefined => {
+  const notification = appNotificationOf(one.data);
+  if (notification === undefined) return undefined;
+  return one.tag === tagOf(notification.canisterId, notification.id) ? notification : undefined;
 };
+
+/** What happens to the copies on screen once the push is decided. */
+interface Decision {
+  /** The push's own tag, where the app answered for it. */
+  pushTag: string | undefined;
+  /** Whether copies under the push's own tag are closed. */
+  closesOwn: boolean;
+  /**
+   * Whether the last notification left on screen stays there. Set where the push
+   * shows nothing in Apple's WebKit, which wants a notification for every push.
+   */
+  isKeepingOne: boolean;
+}
 
 /**
  * Asks the app about each of its notifications on screen, since a dismissal
  * reaches a device only with its next wake-up. Only the app's own answer marks
  * one gone: one that could not be asked has said nothing about what is on screen.
- * Nothing is closed until `decide` names the push's own tag, which the push
- * handles itself; an answer that arrives after that closes its notification then.
+ * Nothing is closed until `decide` says what happens to the push's own copies;
+ * an answer that arrives after that closes its notification then. Closing goes
+ * in the order the notifications were shown, so where one is kept on screen it
+ * is the most recent.
  */
 const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnScreen[]) => {
   const gone = new Set<OnScreen>();
-  let decided: { pushTag: string | undefined } | undefined;
-  let settled = false;
+  const open = new Set(onScreen);
+  let decided: Decision | undefined;
   let isPastDeadline = false;
 
+  const close = (one: OnScreen): void => {
+    if (!open.has(one)) return;
+    if (decided?.isKeepingOne === true && open.size === 1) return;
+    open.delete(one);
+    one.close();
+  };
+
   const ask = async (one: OnScreen): Promise<void> => {
-    const notification = appNotificationOf(one.data);
+    const notification = sweptOf(one);
     if (notification === undefined) return;
     try {
       const app = await appActor(source, notification.canisterId);
@@ -301,10 +328,11 @@ const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnS
       return;
     }
     if (decided === undefined) gone.add(one);
-    else if (one.tag !== decided.pushTag) one.close();
+    else if (one.tag !== decided.pushTag) close(one);
   };
 
-  const queue = onScreen.filter((one) => appNotificationOf(one.data) !== undefined);
+  const queue = onScreen.filter((one) => sweptOf(one) !== undefined);
+  let settled = queue.length === 0;
   const askInTurn = async (): Promise<void> => {
     while (!isPastDeadline) {
       const one = queue.shift();
@@ -323,11 +351,11 @@ const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnS
   return {
     asked,
     isSettled: () => settled,
-    /** Closes what is known gone apart from the push's own. */
-    decide: (pushTag: string | undefined): void => {
-      decided = { pushTag };
-      for (const one of gone) {
-        if (one.tag !== pushTag) one.close();
+    /** Closes what is known gone, and the push's own copies as `decision` says. */
+    decide: (decision: Decision): void => {
+      decided = decision;
+      for (const one of onScreen) {
+        if (one.tag === decision.pushTag ? decision.closesOwn : gone.has(one)) close(one);
       }
     },
   };
@@ -453,15 +481,8 @@ interface Fetched {
   report?: () => Promise<unknown>;
 }
 
-/** What a `userVisibleOnly` subscription owes the user where nothing better can be shown. */
-const generic = (
-  scope: PushNotificationScope,
-  onScreen: readonly OnScreen[],
-  report?: () => Promise<unknown>,
-): Fetched => {
-  if (!replacesByTag(scope)) closeTagged(onScreen, GENERIC_TAG);
-  return { payload: genericPayload(scope), report };
-};
+/** What to show for one push, and what happens to the copies on screen. */
+type Reconciled = Fetched & Omit<Decision, 'pushTag'>;
 
 const genericPayload = (scope: PushNotificationScope): NotificationPayload => ({
   title: 'New notification',
@@ -489,15 +510,19 @@ async function fetchForPush(
   scope: PushNotificationScope,
 ): Promise<Fetched> {
   const resolving = resolvePush(source, scope, inboxNotificationIdOf(event.data));
+  // The display deadline runs from the start of resolution, and a rejection
+  // while the screen is read is observed here and still reaches the await below.
+  const resolved = resolvedWithin(resolving);
+  resolved.catch(() => undefined);
   // Read once, before anything is shown: on Chrome, reading what is on screen
   // right after `showNotification` drops the new notification from the browser's
   // record, which leaves a banner whose click does nothing.
   const onScreen: readonly OnScreen[] =
     (await scope.registration?.getNotifications().catch(() => undefined)) ?? [];
   const others = askAboutOnScreen(source, onScreen);
-  const outcome = await resolvedWithin(resolving);
-  others.decide(outcome?.tag);
-  const fetched = reconcile(scope, onScreen, resolving, outcome);
+  const outcome = await resolved;
+  const { closesOwn, isKeepingOne, ...fetched } = reconcile(scope, onScreen, resolving, outcome);
+  others.decide({ pushTag: outcome?.tag, closesOwn, isKeepingOne });
   // Later answers go on closing under the event's `waitUntil`.
   if (others.isSettled()) return fetched;
   return {
@@ -511,11 +536,20 @@ function reconcile(
   onScreen: readonly OnScreen[],
   resolving: Promise<Outcome>,
   outcome: Outcome | undefined | null,
-): Fetched {
-  if (outcome === null) return generic(scope, onScreen);
+): Reconciled {
+  const isAppleWebKit = !replacesByTag(scope);
+  // Nothing of the app's to show. Apple's WebKit wants a notification for every
+  // push, so there one already on screen stays in its place, and the generic
+  // notification is shown only where nothing is on screen.
+  const nothingToShow = (closesOwn: boolean, report?: () => Promise<unknown>): Reconciled =>
+    isAppleWebKit && onScreen.length > 0
+      ? { payload: showing(genericPayload(scope), false), report, closesOwn, isKeepingOne: true }
+      : { payload: genericPayload(scope), report, closesOwn, isKeepingOne: false };
+
+  if (outcome === null) return nothingToShow(false);
   if (outcome === undefined) {
     // The late answer is never shown; its entry is cleared as undeliverable.
-    return generic(scope, onScreen, async () => {
+    return nothingToShow(false, async () => {
       const late = await resolving;
       await late.clear?.(late.shown === undefined ? late.notShown : { PayloadUnreachable: null });
     });
@@ -523,31 +557,38 @@ function reconcile(
 
   const { shown, dismissed, tag, received, clear } = outcome;
   if (shown !== undefined) {
-    // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
-    if (!replacesByTag(scope) && tag !== undefined) closeTagged(onScreen, tag);
     return {
       payload: showing({ title: shown.title, options: replacing(scope, shown.options) }, true),
       report: () => Promise.all([received?.(), clear?.()]),
+      // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
+      closesOwn: isAppleWebKit,
+      isKeepingOne: false,
     };
   }
-  // The app could not be asked, or the entry is gone: nothing of the app's to go on.
+  // The app could not be asked, or the entry is gone.
   if (tag === undefined) {
-    return generic(
-      scope,
-      onScreen,
-      clear === undefined ? undefined : () => clear(outcome.notShown),
-    );
+    return nothingToShow(false, clear === undefined ? undefined : () => clear(outcome.notShown));
   }
 
   // Dismissed or expired: its copy goes and nothing is shown. Apple's WebKit
-  // wants a notification for every push, so there the dismissed one is shown
-  // again, quietly, and an expired one gets the generic notification.
-  closeTagged(onScreen, tag);
-  if (!replacesByTag(scope)) {
-    if (dismissed !== undefined) return { payload: showing(dismissed, true), report: clear };
-    return generic(scope, onScreen, clear);
+  // shows a dismissed one again, quietly.
+  if (isAppleWebKit) {
+    if (dismissed !== undefined) {
+      return {
+        payload: showing(dismissed, true),
+        report: clear,
+        closesOwn: true,
+        isKeepingOne: false,
+      };
+    }
+    return nothingToShow(true, clear);
   }
-  return { payload: showing(dismissed ?? genericPayload(scope), false), report: clear };
+  return {
+    payload: showing(dismissed ?? genericPayload(scope), false),
+    report: clear,
+    closesOwn: true,
+    isKeepingOne: false,
+  };
 }
 
 /**

@@ -171,68 +171,77 @@ describe('fetchPushNotification', () => {
     removeOf(remove, 3);
   });
 
-  it('closes an earlier generic notification before answering another, since iOS ignores the tag', async () => {
+  it("keeps an earlier generic notification on screen in Apple's WebKit, and shows nothing in its place", async () => {
     const { scope, getNotifications } = fakeScope(SAFARI);
     const close = vi.fn();
     getNotifications.mockResolvedValue([{ tag: 'ii-notification', close }]);
 
-    await fetchAndSettle(
+    const notification = await fetchAndSettle(
+      source(async () => over(fakeService({}))),
+      push({ inbox_notification_id: 3 }),
+      scope,
+    );
+    await notification.settled();
+
+    expect(close).not.toHaveBeenCalled();
+    expect(notification.options.data.show).toBe(false);
+  });
+
+  it("answers the generic notification in Apple's WebKit where nothing is on screen", async () => {
+    const { scope } = fakeScope(SAFARI);
+
+    const notification = await fetchAndSettle(
       source(async () => over(fakeService({}))),
       push({ inbox_notification_id: 3 }),
       scope,
     );
 
-    expect(close).toHaveBeenCalled();
+    expect(notification).toMatchObject(GENERIC);
+    expect(notification.options.data.show).toBe(true);
   });
 
-  it('answers the generic notification at the deadline, and clears the late entry once settled', async () => {
+  it('starts the display deadline with resolution, not once the screen is read', async () => {
     vi.useFakeTimers();
-    const { scope } = fakeScope();
-    let release: (inbox: PwaNotifications) => void = () => undefined;
-    const remove = vi.fn(async () => ({ Ok: {} }));
+    const { scope, getNotifications } = fakeScope();
+    getNotifications.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve([]), 6_000)),
+    );
+    let settled = false;
 
     const fetching = fetchAndSettle(
-      source(
-        () =>
-          new Promise<PwaNotifications>((resolve) => {
-            release = resolve;
-          }),
-      ),
+      source(() => new Promise<PwaNotifications>(() => undefined)),
+      push({ inbox_notification_id: 3 }),
+      scope,
+    ).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(8_000);
+
+    expect(settled).toBe(true);
+    expect(await fetching).toMatchObject(GENERIC);
+  });
+
+  it('rejects with SessionGoneError, and nothing unhandled, where the session ends while the screen is read', async () => {
+    const { scope, getNotifications } = fakeScope();
+    let read: (onScreen: []) => void = () => undefined;
+    getNotifications.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          read = resolve;
+        }),
+    );
+
+    const fetching = fetchAndSettle(
+      source(async () => {
+        throw new SessionGoneError();
+      }),
       push({ inbox_notification_id: 3 }),
       scope,
     );
-    await vi.advanceTimersByTimeAsync(8_000);
-    const notification = await fetching;
-    expect(notification).toMatchObject(GENERIC);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    read([]);
 
-    const acknowledging = notification.settled();
-    release(over(fakeService({ app_remove_pwa_notification: remove })));
-    await acknowledging;
-    removeOf(remove, 3);
-  });
-
-  it('fails the push with SessionGoneError where the session ends after the deadline', async () => {
-    vi.useFakeTimers();
-    const { scope } = fakeScope();
-    let end: (error: Error) => void = () => undefined;
-
-    const fetching = fetchAndSettle(
-      source(
-        () =>
-          new Promise<PwaNotifications>((_, reject) => {
-            end = reject;
-          }),
-      ),
-      push({ inbox_notification_id: 3 }),
-      scope,
-    );
-    await vi.advanceTimersByTimeAsync(8_000);
-    const notification = await fetching;
-    expect(notification).toMatchObject(GENERIC);
-
-    const settling = notification.settled();
-    end(new SessionGoneError());
-    await expect(settling).rejects.toThrow(SessionGoneError);
+    await expect(fetching).rejects.toThrow(SessionGoneError);
   });
 
   it('clears an entry that is gone without a reason', async () => {
@@ -746,8 +755,8 @@ describe('fetchPushNotification', () => {
       removeOf(remove, 3);
     });
 
-    it("answers the generic notification for an expired one in Apple's WebKit, which wants a notification for every push", async () => {
-      const { inbox } = fakeApp([]);
+    it("keeps the copy of an expired notification on screen in Apple's WebKit where it is the only one, and shows nothing", async () => {
+      const { inbox, remove } = fakeApp([]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
       getNotifications.mockResolvedValue([{ tag: 'ii-notification:aaaaa-aa:5', close }]);
@@ -757,8 +766,23 @@ describe('fetchPushNotification', () => {
         push({ inbox_notification_id: 3 }),
         scope,
       );
+      await notification.settled();
 
-      expect(close).toHaveBeenCalled();
+      expect(close).not.toHaveBeenCalled();
+      expect(notification.options.data.show).toBe(false);
+      removeOf(remove, 3);
+    });
+
+    it("answers the generic notification for an expired one in Apple's WebKit where nothing is on screen", async () => {
+      const { inbox } = fakeApp([]);
+      const { scope } = fakeScope(SAFARI);
+
+      const notification = await fetchAndSettle(
+        source(async () => inbox),
+        push({ inbox_notification_id: 3 }),
+        scope,
+      );
+
       expect(notification).toMatchObject(GENERIC);
       expect(notification.options.data.show).toBe(true);
     });
@@ -859,6 +883,96 @@ describe('fetchPushNotification', () => {
         expect(expired.close).toHaveBeenCalled();
         expect(live.close).not.toHaveBeenCalled();
         expect(appsOwn.close).not.toHaveBeenCalled();
+        expect(notification.title).toBe('Hi');
+      });
+
+      it('leaves alone a notification under a tag of its own, whatever its data', async () => {
+        const { inbox, content } = fakeAppAnswering({ '6': async () => [] });
+        const { scope, getNotifications } = fakeScope(CHROME);
+        const appsOwn = {
+          tag: 'invoice-reminder',
+          data: { canisterId: 'aaaaa-aa', id: '6' },
+          close: vi.fn(),
+        };
+        getNotifications.mockResolvedValue([appsOwn]);
+
+        const notification = await fetchAndSettle(
+          source(async () => inbox),
+          push({ inbox_notification_id: 3 }),
+          scope,
+        );
+        await notification.settled();
+
+        expect(appsOwn.close).not.toHaveBeenCalled();
+        expect(content).not.toHaveBeenCalledWith(BigInt(6));
+      });
+
+      it("keeps the most recent copy on screen in Apple's WebKit where every one is gone and the push shows nothing", async () => {
+        const { inbox } = fakeAppAnswering({
+          '5': async () => [],
+          '6': async () => [{ ...LIVE, dismissed: [true] }],
+          '7': async () => [],
+        });
+        const { scope, getNotifications } = fakeScope(SAFARI);
+        const older = onScreen('6');
+        const own = onScreen('5');
+        const newest = onScreen('7');
+        getNotifications.mockResolvedValue([older, own, newest]);
+
+        const notification = await fetchAndSettle(
+          source(async () => inbox),
+          push({ inbox_notification_id: 3 }),
+          scope,
+        );
+        await notification.settled();
+
+        expect(older.close).toHaveBeenCalled();
+        expect(own.close).toHaveBeenCalled();
+        expect(newest.close).not.toHaveBeenCalled();
+        expect(notification.options.data.show).toBe(false);
+      });
+
+      it("keeps the last copy on screen in Apple's WebKit where an answer that arrives later finds it gone", async () => {
+        let answer: (content: unknown[]) => void = () => undefined;
+        const { inbox } = fakeAppAnswering({
+          '5': async () => [],
+          '6': () =>
+            new Promise<unknown[]>((resolve) => {
+              answer = resolve;
+            }),
+        });
+        const { scope, getNotifications } = fakeScope(SAFARI);
+        const own = onScreen('5');
+        const slow = onScreen('6');
+        getNotifications.mockResolvedValue([own, slow]);
+
+        const notification = await fetchAndSettle(
+          source(async () => inbox),
+          push({ inbox_notification_id: 3 }),
+          scope,
+        );
+        expect(own.close).toHaveBeenCalled();
+        expect(notification.options.data.show).toBe(false);
+
+        answer([]);
+        await notification.settled();
+        expect(slow.close).not.toHaveBeenCalled();
+      });
+
+      it("closes every gone copy in Apple's WebKit where the push shows its own", async () => {
+        const { inbox } = fakeAppAnswering({ '6': async () => [] });
+        const { scope, getNotifications } = fakeScope(SAFARI);
+        const expired = onScreen('6');
+        getNotifications.mockResolvedValue([expired]);
+
+        const notification = await fetchAndSettle(
+          source(async () => inbox),
+          push({ inbox_notification_id: 3 }),
+          scope,
+        );
+        await notification.settled();
+
+        expect(expired.close).toHaveBeenCalled();
         expect(notification.title).toBe('Hi');
       });
 

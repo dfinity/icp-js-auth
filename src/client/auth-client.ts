@@ -1347,13 +1347,15 @@ export class AuthClient {
    *
    * Call it from the service worker's `push` listener, with an AuthClient built
    * with the page's options. Where the content cannot be read in time, it
-   * answers a generic notification, since iOS requires one for every push.
+   * answers a generic notification.
    *
    * `options.data.show` says whether to show it. It is `false` where the app
    * dismissed the notification or it expired, and the browser allows a push
-   * that shows nothing. Apple's WebKit, which wants a notification for every
-   * push, always gets `true`, and a dismissed notification is shown again,
-   * quietly, under its tag.
+   * that shows nothing. Apple's WebKit wants a notification for every push, so
+   * there a dismissed notification is shown again, quietly, under its tag, and
+   * `show` is `false` only where another notification stays on screen: the
+   * most recent one is left open for it. The generic notification is shown
+   * there only where nothing is on screen.
    *
    * `options.body` is absent where the app's notification has no body, so the
    * browser shows its title alone.
@@ -1380,7 +1382,7 @@ export class AuthClient {
    * self.addEventListener('push', (event) => {
    *   event.waitUntil((async () => {
    *     const payload = await authClient.fetchNotificationPayload(event);
-   *     if (!payload.options.data.show) return; // dismissed or expired
+   *     if (!payload.options.data.show) return; // nothing to show
    *     await self.registration.showNotification(payload.title, { ...payload.options });
    *   })());
    * });
