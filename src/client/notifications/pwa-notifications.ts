@@ -40,14 +40,16 @@ type CandidSameDeviceLinkStatus =
 
 /**
  * Whether this device delivers this application's notifications through the
- * application's own service worker, for the signed-in account:
- * - `on`: it does.
- * - `off`: the application turned it off here with
+ * application's own service worker, for the signed-in account, in Internet
+ * Identity's terms:
+ * - `subscribed`: it does. The subscription Internet Identity holds is this
+ *   device's, and pushes to it are not unanswered past the limit.
+ * - `disabled`: the application turned it off here with
  *   `AuthClient.unsubscribeFromNotifications`, so nothing reaches this device
  *   until it subscribes again.
- * - `none`: it does not, and was not turned off.
+ * - `not-subscribed`: it does not, and was not turned off.
  */
-export type DeviceNotificationStatus = 'on' | 'off' | 'none';
+export type DeviceNotificationStatus = 'subscribed' | 'disabled' | 'not-subscribed';
 
 /** What Internet Identity holds for this session's browser, account and frontend. */
 type CandidSubscriptionStatus =

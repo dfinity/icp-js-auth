@@ -86,6 +86,14 @@ const PUSH_SUBSCRIPTION_LOCK = 'ic-auth-push-subscription';
 /** The lock over one namespace's sign-in, which `signIn` and `signOut` both move. */
 const signInLockFor = (stateSlot: string): string => `${stateSlot}:sign-in`;
 
+/** A sign-in under way, as a consent answered in the same ceremony sees it. */
+interface SignInInFlight {
+  /** Settles once the sign-in stored its session, or once it failed. */
+  stored: Promise<void>;
+  /** Work the sign-in finishes before it leaves the page for a `returnTo`. */
+  beforeLeaving: Promise<unknown>[];
+}
+
 const IDENTITY_PROVIDER_DEFAULT = 'https://id.ai/authorize';
 const IDENTITY_CANISTER_DEFAULT = 'rdmx6-jaaaa-aaaaa-aaadq-cai';
 
@@ -445,8 +453,8 @@ export class AuthClient {
   // with it, so `getIdentity()` in between waits for the identity.
   #committing: Promise<void> | null = null;
   // Set while a sign-in runs, so a consent answered in the same ceremony can
-  // wait for the session it needs.
-  #signingIn: Promise<Identity> | null = null;
+  // wait for the session it needs and finish before the sign-in leaves the page.
+  #signingIn: SignInInFlight | null = null;
   #stateStorage: StateStorage;
   #signer: Signer;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
@@ -974,17 +982,29 @@ export class AuthClient {
     // written to the store as though it were current. It asks the browser for
     // nothing, so it is safe to do first.
     this.#beginInteraction();
-    const signingIn = this.#runSignIn(options);
-    this.#signingIn = signingIn;
+    let markStored: () => void = () => undefined;
+    const inFlight: SignInInFlight = {
+      stored: new Promise<void>((resolve) => {
+        markStored = resolve;
+      }),
+      beforeLeaving: [],
+    };
+    this.#signingIn = inFlight;
     try {
-      return await signingIn;
+      return await this.#runSignIn(inFlight, markStored, options);
     } finally {
-      if (this.#signingIn === signingIn) this.#signingIn = null;
+      // A sign-in that failed stores nothing, and keeps nobody waiting for it.
+      markStored();
+      if (this.#signingIn === inFlight) this.#signingIn = null;
       this.#endInteraction();
     }
   }
 
-  async #runSignIn(options?: AuthClientSignInOptions): Promise<Identity> {
+  async #runSignIn(
+    inFlight: SignInInFlight,
+    markStored: () => void,
+    options?: AuthClientSignInOptions,
+  ): Promise<Identity> {
     // Journaled first, so a redirect flow finds it on the load that comes back:
     // the ceremony returns to the URL it was started from, which is rarely where
     // the user was. Journaled only when the caller gave one, so the journal of a
@@ -1106,6 +1126,7 @@ export class AuthClient {
       // publish a credential for a sign-in nothing has recorded yet.
       const committing = (async () => {
         await guarded(() => this.#persistSession(key, sessionChain, appChain.publicKey));
+        markStored();
         await guarded(() => this.#promoteAppCredential(appKey, appChain));
 
         await guarded(async () => {
@@ -1139,6 +1160,12 @@ export class AuthClient {
       const target = await returnTo;
       if (typeof target === 'string') {
         await resubscribing;
+        // Work a consent answered in this ceremony started once the session was stored.
+        let work = inFlight.beforeLeaving.shift();
+        while (work !== undefined) {
+          await work;
+          work = inFlight.beforeLeaving.shift();
+        }
         // A sign-out or later sign-in may have taken over during that wait.
         this.#assertCurrent(signInLock);
         globalThis.location.replace(target);
@@ -1341,10 +1368,16 @@ export class AuthClient {
     // A sign-in restores this origin's subscription, which Internet Identity
     // refuses while consent is missing: consent given after it restores it here.
     // Answered in the same ceremony as a sign-in, consent can arrive before that
-    // sign-in has stored the session the restore is made as.
+    // sign-in has stored the session the restore is made as, and the sign-in
+    // waits for the restore before it leaves the page.
     if (status.granted) {
-      await this.#signingIn?.catch(() => undefined);
-      await this.subscribeToNotifications({ interactive: false }).catch(() => undefined);
+      const signingIn = this.#signingIn;
+      const restoring = (async () => {
+        await signingIn?.stored;
+        await this.subscribeToNotifications({ interactive: false });
+      })().catch(() => undefined);
+      signingIn?.beforeLeaving.push(restoring);
+      await restoring;
     }
     return status;
   }
@@ -1591,19 +1624,24 @@ export class AuthClient {
    * Whether this device delivers this application's notifications through the
    * application's own service worker, for the signed-in account.
    *
-   * Answers `off` where {@link unsubscribeFromNotifications} turned this device
+   * Answers `subscribed` only where the subscription Internet Identity holds is
+   * this device's and pushes to it are not unanswered past the limit. Answers
+   * `disabled` where {@link unsubscribeFromNotifications} turned this device
    * off, until {@link subscribeToNotifications} turns it on again or the user
    * allows it again at Internet Identity. Read it to paint a per-device switch,
-   * and to leave a device the user turned off alone: `none` alone is where an
-   * application with notification permission already granted subscribes
-   * without asking.
+   * and to leave a device the user turned off alone: `not-subscribed` alone is
+   * where an application with notification permission already granted
+   * subscribes without asking.
    *
-   * @returns Whether this device is on, turned off, or neither.
+   * Read under the lock subscribing and unsubscribing take on this origin, so
+   * it never answers from halfway through either.
+   *
+   * @returns Whether this device is subscribed, disabled, or neither.
    * @throws {NotificationsUnsupportedError} Where this browser has no Web Push.
    * @throws {SessionGoneError} Where this origin holds no live session.
    * @example
    * const status = await authClient.getDeviceNotificationStatus();
-   * if (status === 'none' && Notification.permission === 'granted') {
+   * if (status === 'not-subscribed' && Notification.permission === 'granted') {
    *   await authClient.subscribeToNotifications();
    * }
    */
@@ -1611,11 +1649,13 @@ export class AuthClient {
     if (globalThis.PushManager === undefined) {
       throw new NotificationsUnsupportedError('This browser has no Web Push');
     }
-    const status = await (await this.#pwaNotifications()).subscriptionStatus();
-    if (status.kind === 'disabled') return 'off';
-    if (status.kind === 'not-subscribed') return 'none';
-    const held = await heldPushSubscription();
-    return held?.endpoint === status.subscription.endpoint ? 'on' : 'none';
+    return this.#queueSubscribe(async () => {
+      const status = await (await this.#pwaNotifications()).subscriptionStatus();
+      if (status.kind !== 'subscribed') return status.kind;
+      const held = await heldPushSubscription();
+      const isThisDevice = held?.endpoint === status.subscription.endpoint;
+      return isThisDevice && !status.subscription.isPastLimit ? 'subscribed' : 'not-subscribed';
+    });
   }
 
   /**
@@ -1922,11 +1962,13 @@ export class AuthClient {
    * lock every client, tab and service worker of this origin takes around its
    * push subscription.
    */
-  #queueSubscribe(work: () => Promise<void>): Promise<void> {
-    const next = this.#subscribing
-      .catch(() => undefined)
-      .then(() => withMintLock(PUSH_SUBSCRIPTION_LOCK, work));
-    this.#subscribing = next;
+  #queueSubscribe<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.#subscribing.then(() => withMintLock(PUSH_SUBSCRIPTION_LOCK, work));
+    // Settled either way: a failure belongs to its caller, not to the work after it.
+    this.#subscribing = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 
