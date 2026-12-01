@@ -3789,9 +3789,14 @@ describe("AuthClient and this origin's push subscription", () => {
   describe('requestNotificationConsent', () => {
     /**
      * A sign-in with a `returnTo` and a consent answered in the same ceremony,
-     * the sign-in holding back its session until `store` is called.
+     * the sign-in holding back its session until `store` is called. The consent
+     * is answered once `consent` settles, and asked for first where `isConsentFirst`.
      */
-    async function inOneCeremony(namespace: string, consent: JsonRpcBody) {
+    async function inOneCeremony(
+      namespace: string,
+      consent: JsonRpcBody | Promise<JsonRpcBody>,
+      isConsentFirst = false,
+    ) {
       const storage = spyStorage();
       let store: () => void = () => undefined;
       const stored = new Promise<void>((resolve) => {
@@ -3812,9 +3817,14 @@ describe("AuthClient and this origin's push subscription", () => {
       const client = track(new AuthClient({ namespace, credentialStorage: storage }));
       const transport = FakeTransport.last();
       handleSignIn(transport);
-      handleNotificationConsent(transport, consent);
+      transport.onRequest(async (req) => {
+        if (req.method !== 'ii_notification_consent') return;
+        if (req.id === undefined || req.id === null) return;
+        return { jsonrpc: '2.0', id: req.id, ...(await consent) };
+      });
+      const consentingFirst = isConsentFirst ? client.requestNotificationConsent() : undefined;
       const signingIn = client.signIn({ returnTo: '/app' });
-      const consenting = client.requestNotificationConsent();
+      const consenting = consentingFirst ?? client.requestNotificationConsent();
       await vi.waitFor(() =>
         expect(storage.set).toHaveBeenCalledWith(slotsFor(namespace).session, expect.anything()),
       );
@@ -3861,6 +3871,47 @@ describe("AuthClient and this origin's push subscription", () => {
       expect(atLeaving).toEqual({ prepares: 2, sets: 1 });
       expect(requestPermission).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['after', false],
+      ['before', true],
+    ])(
+      'waits, before it leaves the page, for a consent asked for %s it and answered once its session is stored',
+      async (_order, isConsentFirst) => {
+        const { requestPermission } = serviceWorker('granted');
+        await saveVapidKey(VAPID);
+        const { prepare, set } = fakeCalls();
+        // The sign-in's own restore is refused, as Internet Identity refuses before consent.
+        prepare.mockRejectedValueOnce(new NotificationsNotAllowedError());
+        let answer: () => void = () => undefined;
+        const answered = new Promise<JsonRpcBody>((resolve) => {
+          answer = () => resolve({ result: { granted: true } });
+        });
+        const { signingIn, consenting, store, replace } = await inOneCeremony(
+          `consent-answered-late-${isConsentFirst}`,
+          answered,
+          isConsentFirst,
+        );
+        const atLeaving = { prepares: 0, sets: 0 };
+        replace.mockImplementation(() => {
+          atLeaving.prepares = prepare.mock.calls.length;
+          atLeaving.sets = set.mock.calls.length;
+        });
+
+        store();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+        await settle();
+        expect(replace).not.toHaveBeenCalled();
+
+        answer();
+        await expect(consenting).resolves.toEqual({ granted: true });
+        await signingIn;
+
+        expect(replace).toHaveBeenCalledWith('http://localhost/app');
+        expect(atLeaving).toEqual({ prepares: 2, sets: 1 });
+        expect(requestPermission).not.toHaveBeenCalled();
+      },
+    );
 
     it('restores nothing where consent is refused', async () => {
       serviceWorker('granted');

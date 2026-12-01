@@ -455,6 +455,9 @@ export class AuthClient {
   // Set while a sign-in runs, so a consent answered in the same ceremony can
   // wait for the session it needs and finish before the sign-in leaves the page.
   #signingIn: SignInInFlight | null = null;
+  // Consent requests in flight, each settled either way, so a sign-in started
+  // after one finishes it before leaving the page.
+  readonly #consenting = new Set<Promise<void>>();
   #stateStorage: StateStorage;
   #signer: Signer;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
@@ -987,7 +990,7 @@ export class AuthClient {
       stored: new Promise<void>((resolve) => {
         markStored = resolve;
       }),
-      beforeLeaving: [],
+      beforeLeaving: [...this.#consenting],
     };
     this.#signingIn = inFlight;
     try {
@@ -1349,6 +1352,24 @@ export class AuthClient {
    * const { granted } = await authClient.requestNotificationConsent();
    */
   async requestNotificationConsent(): Promise<NotificationConsentStatus> {
+    const consenting = this.#runConsent();
+    // Registered before the answer arrives, so a sign-in in the same ceremony,
+    // started before or after this, does not leave the page while the consent
+    // or its restore is under way.
+    const settled = consenting.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#signingIn?.beforeLeaving.push(settled);
+    this.#consenting.add(settled);
+    try {
+      return await consenting;
+    } finally {
+      this.#consenting.delete(settled);
+    }
+  }
+
+  async #runConsent(): Promise<NotificationConsentStatus> {
     // The channel lock and not the sign-in lock, for the reason `requestAttributes`
     // takes it: this opens the signer channel, which an origin has one of, and
     // writes nothing anyone else reads.
@@ -1368,16 +1389,10 @@ export class AuthClient {
     // A sign-in restores this origin's subscription, which Internet Identity
     // refuses while consent is missing: consent given after it restores it here.
     // Answered in the same ceremony as a sign-in, consent can arrive before that
-    // sign-in has stored the session the restore is made as, and the sign-in
-    // waits for the restore before it leaves the page.
+    // sign-in has stored the session the restore is made as.
     if (status.granted) {
-      const signingIn = this.#signingIn;
-      const restoring = (async () => {
-        await signingIn?.stored;
-        await this.subscribeToNotifications({ interactive: false });
-      })().catch(() => undefined);
-      signingIn?.beforeLeaving.push(restoring);
-      await restoring;
+      await this.#signingIn?.stored;
+      await this.subscribeToNotifications({ interactive: false }).catch(() => undefined);
     }
     return status;
   }
