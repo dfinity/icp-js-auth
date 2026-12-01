@@ -346,7 +346,7 @@ describe('fetchPushNotification', () => {
       const { inbox } = fakeApp([
         {
           title: 'Hi',
-          body: 'There',
+          body: ['There'],
           url: ['/inbox'],
           metadata: [[['user', { Text: 'user-42' }]]],
           dismissed: [],
@@ -376,6 +376,21 @@ describe('fetchPushNotification', () => {
       });
     });
 
+    it('leaves out the body where the canister answers none', async () => {
+      const { inbox } = fakeApp([{ title: 'Hi', body: [], url: [], metadata: [], dismissed: [] }]);
+      const { scope } = fakeScope();
+
+      const notification = await fetchAndSettle(
+        source(async () => inbox),
+        push({ inbox_notification_id: 3 }),
+        scope,
+      );
+
+      expect(notification.title).toBe('Hi');
+      expect(notification.options).not.toHaveProperty('body');
+      expect(notification.options.tag).toBe('ii-notification:aaaaa-aa:5');
+    });
+
     it.each([
       ['text as a string', { Text: 'user-42' }, 'user-42'],
       ['a natural number as a bigint', { Nat: BigInt(42) }, BigInt(42)],
@@ -394,7 +409,7 @@ describe('fetchPushNotification', () => {
       ],
     ])('passes metadata %s', async (_kind, value, expected) => {
       const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [[['entry', value]]], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [[['entry', value]]], dismissed: [] },
       ]);
       const { scope } = fakeScope();
 
@@ -422,7 +437,7 @@ describe('fetchPushNotification', () => {
             [
               {
                 title: 'Hi',
-                body: 'There',
+                body: ['There'],
                 url: [],
                 metadata: [
                   [
@@ -473,7 +488,7 @@ describe('fetchPushNotification', () => {
 
     it('leaves out the metadata where the canister answers none', async () => {
       const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope } = fakeScope();
 
@@ -513,6 +528,7 @@ describe('fetchPushNotification', () => {
       );
 
       expect(notification.title).toBe('Hi');
+      expect(notification.options.body).toBe('There');
       expect(notification.options.data).toEqual({
         canisterId: 'aaaaa-aa',
         id: '5',
@@ -524,7 +540,7 @@ describe('fetchPushNotification', () => {
 
     it('closes its copy and shows nothing for a notification the app dismissed, where the tag is honoured', async () => {
       const { inbox, received, remove } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [true] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [true] },
       ]);
       const { scope, getNotifications } = fakeScope(CHROME);
       const close = vi.fn();
@@ -548,7 +564,7 @@ describe('fetchPushNotification', () => {
 
     it("shows a dismissed notification again, quietly, in Apple's WebKit, which wants a notification for every push", async () => {
       const { inbox, received } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [true] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [true] },
       ]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
@@ -612,7 +628,7 @@ describe('fetchPushNotification', () => {
 
     it('shows a live notification and reports it received while a window of the app has focus', async () => {
       const { inbox, received, remove } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope } = fakeScope(CHROME);
       const matchAll = vi.fn(async () => [{ focused: true, visibilityState: 'visible' }]);
@@ -633,7 +649,7 @@ describe('fetchPushNotification', () => {
 
     it('reports it received and clears the entry as it resolves, under waitUntil', async () => {
       const { inbox, received, remove } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope } = fakeScope();
 
@@ -652,7 +668,7 @@ describe('fetchPushNotification', () => {
 
     it('closes a copy of the same notification already on screen before answering it, since iOS ignores the tag', async () => {
       const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
@@ -670,7 +686,7 @@ describe('fetchPushNotification', () => {
 
     it('replaces a copy of the same notification in place where the tag is honoured, and renotifies', async () => {
       const { inbox } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope, getNotifications } = fakeScope(CHROME);
       const close = vi.fn();
@@ -750,7 +766,7 @@ describe('fetchPushNotification', () => {
     it('never shows an answer that arrives after the deadline, and clears it as unreachable', async () => {
       vi.useFakeTimers();
       const { inbox, received, remove } = fakeApp([
-        { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] },
+        { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
       ]);
       const { scope } = fakeScope();
       let release: () => void = () => undefined;
@@ -797,7 +813,7 @@ describe('fetchPushNotification', () => {
     });
 
     describe('closing what the app dismissed since', () => {
-      const LIVE = { title: 'Hi', body: 'There', url: [], metadata: [], dismissed: [] };
+      const LIVE = { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] };
 
       /** The app answers `answers[id]` for each id, and live for any other, such as the push's own (5). */
       function fakeAppAnswering(answers: Record<string, () => Promise<unknown[]>>) {

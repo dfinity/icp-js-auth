@@ -120,7 +120,8 @@ type Value =
 /** A notification's text, as the app's canister answers for it. */
 interface NotificationContent {
   title: string;
-  body: string;
+  /** Absent where the app shows only a title. */
+  body: [] | [string];
   url: [] | [string];
   metadata: [] | [[string, Value][]];
   /** Absent from a canister on a library that predates dismissals it keeps. */
@@ -154,7 +155,7 @@ const appIdlFactory: IDL.InterfaceFactory = () => {
         IDL.Opt(
           IDL.Record({
             title: IDL.Text,
-            body: IDL.Text,
+            body: IDL.Opt(IDL.Text),
             url: IDL.Opt(IDL.Text),
             metadata: IDL.Opt(IDL.Vec(IDL.Tuple(IDL.Text, Value))),
             dismissed: IDL.Opt(IDL.Bool),
@@ -429,15 +430,16 @@ async function resolvePush(
     metadata: shown.metadata[0] === undefined ? undefined : metadataOf(shown.metadata[0]),
     show: true,
   };
+  const body = shown.body[0] === undefined ? {} : { body: shown.body[0] };
   if (shown.dismissed[0] === true) {
     return {
-      dismissed: { title: shown.title, options: { body: shown.body, tag, data, silent: true } },
+      dismissed: { title: shown.title, options: { ...body, tag, data, silent: true } },
       tag,
       clear,
     };
   }
   return {
-    shown: { title: shown.title, options: { body: shown.body, tag, data } },
+    shown: { title: shown.title, options: { ...body, tag, data } },
     tag,
     received: () => app._internet_identity_notification_received(entry.id).catch(() => undefined),
     clear,

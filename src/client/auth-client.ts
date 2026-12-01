@@ -1355,6 +1355,9 @@ export class AuthClient {
    * push, always gets `true`, and a dismissed notification is shown again,
    * quietly, under its tag.
    *
+   * `options.body` is absent where the app's notification has no body, so the
+   * browser shows its title alone.
+   *
    * To avoid notifying someone already looking at what a notification is
    * about, the app decides in its canister at send time, not in the service
    * worker. The page reports what it shows every 5 seconds while it is visible,
