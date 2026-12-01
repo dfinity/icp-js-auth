@@ -1353,8 +1353,8 @@ export class AuthClient {
    * dismissed the notification or it expired, and the browser allows a push
    * that shows nothing. Apple's WebKit wants a notification for every push, so
    * there a dismissed notification is shown again, quietly, under its tag, and
-   * `show` is `false` only where another notification stays on screen: the
-   * most recent one is left open for it. The generic notification is shown
+   * `show` is `false` only where another notification stays on screen: one of
+   * the app's notifications is left open for it. The generic notification is shown
    * there only where nothing is on screen.
    *
    * `options.body` is absent where the app's notification has no body, so the

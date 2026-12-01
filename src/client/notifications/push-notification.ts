@@ -300,9 +300,8 @@ interface Decision {
  * reaches a device only with its next wake-up. Only the app's own answer marks
  * one gone: one that could not be asked has said nothing about what is on screen.
  * Nothing is closed until `decide` says what happens to the push's own copies;
- * an answer that arrives after that closes its notification then. Closing goes
- * in the order the notifications were shown, so where one is kept on screen it
- * is the most recent.
+ * an answer that arrives after that closes its notification then. Where one
+ * must stay on screen, the last one still open is kept.
  */
 const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnScreen[]) => {
   const gone = new Set<OnScreen>();
