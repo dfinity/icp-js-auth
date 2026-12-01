@@ -157,7 +157,7 @@ export interface PwaNotificationService {
   ): Promise<{ Ok: CandidSubscriptionStatus } | { Err: NotificationError }>;
   app_disable_pwa_webpush_subscription(
     request: FrontendRequest,
-  ): Promise<{ Ok: null } | { Err: DisableError }>;
+  ): Promise<{ Ok: null } | { Pending: null } | { Err: DisableError }>;
   app_get_pwa_notification(request: { inbox_notification_id: bigint }): Promise<
     | {
         Ok: {
@@ -265,7 +265,7 @@ const idlFactory: IDL.InterfaceFactory = ({ IDL }) => {
     ),
     app_disable_pwa_webpush_subscription: IDL.Func(
       [FrontendRequest],
-      [IDL.Variant({ Ok: IDL.Null, Err: DisableError })],
+      [IDL.Variant({ Ok: IDL.Null, Pending: IDL.Null, Err: DisableError })],
       [],
     ),
     app_get_pwa_notification: IDL.Func(
@@ -369,10 +369,30 @@ const unwrapNotification = <T>(
 /** How much longer each ask after the first waits than the one before it. */
 const PREPARE_RETRY_STEP_MS = 1_000;
 
-/** Enough asks to outlast Internet Identity fetching its VAPID key or drawing randomness. */
+/**
+ * Enough asks to outlast Internet Identity fetching its VAPID key, drawing
+ * randomness, or reading an application's alternative origins.
+ */
 const PREPARE_ATTEMPTS = 4;
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * `ask`'s first answer that is not Pending, asked again with a growing wait
+ * while Internet Identity answers Pending, or `undefined` where it still does
+ * after the last attempt.
+ */
+const pastPending = async <T>(
+  ask: () => Promise<T | { Pending: null }>,
+): Promise<Exclude<T, { Pending: null }> | undefined> => {
+  for (let attempt = 0; attempt < PREPARE_ATTEMPTS; attempt++) {
+    if (attempt > 0) await wait(attempt * PREPARE_RETRY_STEP_MS);
+    const response = await ask();
+    if (typeof response === 'object' && response !== null && 'Pending' in response) continue;
+    return response as Exclude<T, { Pending: null }>;
+  }
+  return undefined;
+};
 
 /** The subscription Internet Identity delivers to for this session's browser, account and frontend. */
 export interface RegisteredSubscription {
@@ -436,17 +456,17 @@ export class PwaNotifications {
    * answers Pending: it is still fetching its VAPID key or drawing randomness.
    */
   async prepare(): Promise<SubscriptionKeys> {
-    for (let attempt = 0; attempt < PREPARE_ATTEMPTS; attempt++) {
-      if (attempt > 0) await wait(attempt * PREPARE_RETRY_STEP_MS);
-      const response = await this.#service.app_prepare_pwa_webpush_subscription(this.#frontend);
-      if ('Pending' in response) continue;
-      const keys = unwrapSubscription(response);
-      return {
-        vapidPublicKey: new Uint8Array(keys.vapid_public_key),
-        transportPublicKey: new Uint8Array(keys.transport_public_key),
-      };
+    const response = await pastPending(() =>
+      this.#service.app_prepare_pwa_webpush_subscription(this.#frontend),
+    );
+    if (response === undefined) {
+      throw new Error('Internet Identity is not ready to hand out subscription keys yet');
     }
-    throw new Error('Internet Identity is not ready to hand out subscription keys yet');
+    const keys = unwrapSubscription(response);
+    return {
+      vapidPublicKey: new Uint8Array(keys.vapid_public_key),
+      transportPublicKey: new Uint8Array(keys.transport_public_key),
+    };
   }
 
   /** Registers this device's subscription, or removes it where `subscription` is `null`. */
@@ -463,12 +483,18 @@ export class PwaNotifications {
    * Marks this device's subscription disabled: Internet Identity sends nothing
    * to it, and still keeps its own path on this device quiet. A later
    * {@link set} registers a fresh, enabled one.
+   *
+   * Asked again while Internet Identity answers Pending, as it does until it has
+   * read the application's alternative origins, so the opt-out is recorded.
    */
   async disable(): Promise<void> {
-    unwrapSubscription(
-      await this.#service.app_disable_pwa_webpush_subscription(this.#frontend),
-      'Internet Identity could not disable this push subscription',
+    const response = await pastPending(() =>
+      this.#service.app_disable_pwa_webpush_subscription(this.#frontend),
     );
+    if (response === undefined) {
+      throw new Error('Internet Identity is not ready to disable this push subscription yet');
+    }
+    unwrapSubscription(response, 'Internet Identity could not disable this push subscription');
   }
 
   /**

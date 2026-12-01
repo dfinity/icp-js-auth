@@ -149,6 +149,39 @@ describe('PwaNotifications', () => {
     expect(disable).toHaveBeenCalledWith({ frontend_origin: [FRONTEND] });
   });
 
+  it('asks again while Internet Identity answers Pending, as it does until it has read the alternative origins, so the opt-out is recorded', async () => {
+    vi.useFakeTimers();
+    const disable = vi
+      .fn()
+      .mockResolvedValueOnce({ Pending: null })
+      .mockResolvedValueOnce({ Pending: null })
+      .mockResolvedValueOnce({ Ok: null });
+    const disabling = over(
+      fakeService({ app_disable_pwa_webpush_subscription: disable }),
+    ).disable();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(disable).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_001);
+
+    await expect(disabling).resolves.toBeUndefined();
+    expect(disable).toHaveBeenCalledTimes(3);
+  });
+
+  it('fails a disable Internet Identity still answers Pending after its last attempt', async () => {
+    vi.useFakeTimers();
+    const disable = vi.fn(async () => ({ Pending: null }));
+    const disabling = over(
+      fakeService({ app_disable_pwa_webpush_subscription: disable }),
+    ).disable();
+    const failed = expect(disabling).rejects.toThrow('not ready to disable');
+
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    await failed;
+    expect(disable).toHaveBeenCalledTimes(4);
+  });
+
   it.each([
     [{ NoSuchSession: null }, SessionGoneError],
     [{ NoSuchFrontend: null }, "lists no frontend at this page's origin"],
