@@ -75,12 +75,22 @@ export interface NotificationPayload {
   /**
    * Spread into `showNotification`'s options before the app's own. `actions`
    * is empty, which keeps Chrome on Android from adding its own button to
-   * turn the site's notifications off; an app's own actions replace it.
+   * turn the site's notifications off; an app's own actions replace it. A
+   * notification shown again from the screen keeps the icon, badge, image,
+   * direction, language, `requireInteraction` and actions it was shown with.
    */
   options: NotificationOptions & {
     renotify?: boolean;
-    actions?: { action: string; title: string }[];
+    image?: string;
+    actions?: NotificationAction[];
   };
+}
+
+/** A button on a notification, as `showNotification` takes it and a notification on screen lists it. */
+export interface NotificationAction {
+  action: string;
+  title: string;
+  icon?: string;
 }
 
 /** The part of a service worker's `notificationclick` event {@link AuthClient.markNotificationOpened} reads. */
@@ -112,6 +122,15 @@ export interface PushNotificationScope {
         readonly body: string;
         readonly tag: string;
         readonly data?: unknown;
+        /** Empty where the notification has none; likewise `badge` and `image`. */
+        readonly icon?: string;
+        readonly badge?: string;
+        readonly image?: string;
+        readonly dir?: NotificationDirection;
+        /** Empty where the notification names no language. */
+        readonly lang?: string;
+        readonly requireInteraction?: boolean;
+        readonly actions?: readonly NotificationAction[];
         close(): void;
       }[]
     >;
@@ -501,13 +520,28 @@ const genericPayload = (scope: PushNotificationScope): NotificationPayload => ({
 const isAnsweredHere = (one: OnScreen): boolean =>
   sweptOf(one) !== undefined || one.tag === GENERIC_TAG || one.tag === PROBE_TAG;
 
-/** `one` shown again under its own tag and data, without alerting. */
+/** `text` as an option, left out where it is absent or empty, as a notification on screen lists an unset one. */
+const textOption = <K extends string>(key: K, text: string | undefined): { [key in K]?: string } =>
+  text === undefined || text === '' ? {} : ({ [key]: text } as { [key in K]: string });
+
+/** `one` shown again as it is on screen, under its own tag and data, without alerting. */
 const reshowing = (one: OnScreen): NotificationPayload =>
   marked(
     {
       title: one.title,
       options: {
-        ...(one.body === '' ? {} : { body: one.body }),
+        ...textOption('body', one.body),
+        ...textOption('icon', one.icon),
+        ...textOption('badge', one.badge),
+        ...textOption('image', one.image),
+        ...textOption('lang', one.lang),
+        ...(one.dir === undefined ? {} : { dir: one.dir }),
+        ...(one.requireInteraction === undefined
+          ? {}
+          : { requireInteraction: one.requireInteraction }),
+        ...(one.actions === undefined || one.actions.length === 0
+          ? {}
+          : { actions: one.actions.map((action) => ({ ...action })) }),
         tag: one.tag,
         data: typeof one.data === 'object' && one.data !== null ? one.data : {},
         silent: true,
@@ -653,7 +687,7 @@ export async function fetchPushNotificationPayload(
       reporting.catch(() => undefined);
     }
   }
-  return { title: payload.title, options: { ...payload.options, actions: [] } };
+  return { title: payload.title, options: { actions: [], ...payload.options } };
 }
 
 /** See {@link AuthClient.markNotificationOpened}. A failed report is dropped. */

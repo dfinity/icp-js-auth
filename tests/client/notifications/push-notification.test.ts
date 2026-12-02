@@ -48,8 +48,8 @@ const CHROME =
 
 function fakeScope(userAgent = CHROME) {
   const getNotifications = vi.fn(
-    async (): Promise<
-      { title: string; body: string; tag: string; data?: unknown; close(): void }[]
+    async (): ReturnType<
+      NonNullable<PushNotificationScope['registration']>['getNotifications']
     > => [],
   );
   return {
@@ -903,7 +903,7 @@ describe('fetchPushNotification', () => {
           close: vi.fn(),
         };
         getNotifications.mockResolvedValue([copy]);
-        return { scope, copy };
+        return { scope, copy, getNotifications };
       };
 
       const FIRST_AGAIN = {
@@ -931,6 +931,41 @@ describe('fetchPushNotification', () => {
 
         expect(second).toEqual(FIRST_AGAIN);
         expect(copy.close).toHaveBeenCalledTimes(1);
+      });
+
+      it('shows the first again with the icon, actions and other display fields the app showed it with', async () => {
+        const { scope, copy, getNotifications } = await showFirst();
+        const shownByTheApp = {
+          ...copy,
+          icon: 'https://app.example.com/icon.png',
+          badge: 'https://app.example.com/badge.png',
+          image: '',
+          dir: 'ltr' as const,
+          lang: '',
+          requireInteraction: true,
+          actions: [{ action: 'reply', title: 'Reply' }],
+        };
+        getNotifications.mockResolvedValue([shownByTheApp]);
+
+        const second = await fetchAndSettle(
+          source(async () => over(fakeService({}))),
+          push({ inbox_notification_id: 4 }),
+          scope,
+        );
+        await second.settled();
+
+        expect({ title: second.title, options: second.options }).toEqual({
+          title: 'Hi',
+          options: {
+            ...FIRST_AGAIN.options,
+            icon: 'https://app.example.com/icon.png',
+            badge: 'https://app.example.com/badge.png',
+            dir: 'ltr',
+            requireInteraction: true,
+            actions: [{ action: 'reply', title: 'Reply' }],
+          },
+        });
+        expect(shownByTheApp.close).toHaveBeenCalledTimes(1);
       });
 
       it('shows the first again, quietly, in its place where the second is gone', async () => {
