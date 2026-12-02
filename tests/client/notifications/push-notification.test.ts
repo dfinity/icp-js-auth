@@ -48,7 +48,9 @@ const CHROME =
 
 function fakeScope(userAgent = CHROME) {
   const getNotifications = vi.fn(
-    async (): Promise<{ tag: string; data?: unknown; close(): void }[]> => [],
+    async (): Promise<
+      { title: string; body: string; tag: string; data?: unknown; close(): void }[]
+    > => [],
   );
   return {
     scope: {
@@ -171,10 +173,12 @@ describe('fetchPushNotification', () => {
     removeOf(remove, 3);
   });
 
-  it("keeps an earlier generic notification on screen in Apple's WebKit, and shows nothing in its place", async () => {
+  it("shows an earlier generic notification again, quietly, in its place in Apple's WebKit", async () => {
     const { scope, getNotifications } = fakeScope(SAFARI);
     const close = vi.fn();
-    getNotifications.mockResolvedValue([{ tag: 'ii-notification', close }]);
+    getNotifications.mockResolvedValue([
+      { title: 'New notification', body: '', tag: 'ii-notification', close },
+    ]);
 
     const notification = await fetchAndSettle(
       source(async () => over(fakeService({}))),
@@ -183,8 +187,28 @@ describe('fetchPushNotification', () => {
     );
     await notification.settled();
 
-    expect(close).not.toHaveBeenCalled();
-    expect(notification.options.data.dismissed).toBe(true);
+    expect(close).toHaveBeenCalled();
+    expect({ title: notification.title, options: notification.options }).toEqual({
+      title: 'New notification',
+      options: { tag: 'ii-notification', data: { dismissed: false }, silent: true, actions: [] },
+    });
+  });
+
+  it("answers the generic notification, quietly, in Apple's WebKit where only an app's own notification is on screen", async () => {
+    const { scope, getNotifications } = fakeScope(SAFARI);
+    const appsOwn = { title: 'Chat', body: '', tag: 'chat', close: vi.fn() };
+    getNotifications.mockResolvedValue([appsOwn]);
+
+    const notification = await fetchAndSettle(
+      source(async () => over(fakeService({}))),
+      push({ inbox_notification_id: 3 }),
+      scope,
+    );
+    await notification.settled();
+
+    expect(appsOwn.close).not.toHaveBeenCalled();
+    expect(notification).toMatchObject(GENERIC);
+    expect(notification.options).toMatchObject({ silent: true, data: { dismissed: false } });
   });
 
   it("answers the generic notification in Apple's WebKit where nothing is on screen", async () => {
@@ -554,7 +578,13 @@ describe('fetchPushNotification', () => {
       const { scope, getNotifications } = fakeScope(CHROME);
       const close = vi.fn();
       getNotifications.mockResolvedValue([
-        { tag: 'ii-notification:aaaaa-aa:5', data: { canisterId: 'aaaaa-aa', id: '5' }, close },
+        {
+          title: 'Hi',
+          body: 'There',
+          tag: 'ii-notification:aaaaa-aa:5',
+          data: { canisterId: 'aaaaa-aa', id: '5' },
+          close,
+        },
       ]);
       const event = push({ inbox_notification_id: 3 });
 
@@ -577,7 +607,9 @@ describe('fetchPushNotification', () => {
       ]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
-      getNotifications.mockResolvedValue([{ tag: 'ii-notification:aaaaa-aa:5', close }]);
+      getNotifications.mockResolvedValue([
+        { title: 'Hi', body: 'There', tag: 'ii-notification:aaaaa-aa:5', close },
+      ]);
 
       const notification = await fetchAndSettle(
         source(async () => inbox),
@@ -681,7 +713,9 @@ describe('fetchPushNotification', () => {
       ]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
-      getNotifications.mockResolvedValue([{ tag: 'ii-notification:aaaaa-aa:5', close }]);
+      getNotifications.mockResolvedValue([
+        { title: 'Hi', body: 'There', tag: 'ii-notification:aaaaa-aa:5', close },
+      ]);
 
       const notification = await fetchAndSettle(
         source(async () => inbox),
@@ -700,7 +734,13 @@ describe('fetchPushNotification', () => {
       const { scope, getNotifications } = fakeScope(CHROME);
       const close = vi.fn();
       getNotifications.mockResolvedValue([
-        { tag: 'ii-notification:aaaaa-aa:5', data: { canisterId: 'aaaaa-aa', id: '5' }, close },
+        {
+          title: 'Hi',
+          body: 'There',
+          tag: 'ii-notification:aaaaa-aa:5',
+          data: { canisterId: 'aaaaa-aa', id: '5' },
+          close,
+        },
       ]);
 
       const notification = await fetchAndSettle(
@@ -740,7 +780,9 @@ describe('fetchPushNotification', () => {
       const { inbox, remove } = fakeApp([]);
       const { scope, getNotifications } = fakeScope();
       const close = vi.fn();
-      getNotifications.mockResolvedValue([{ tag: 'ii-notification:aaaaa-aa:5', close }]);
+      getNotifications.mockResolvedValue([
+        { title: 'Hi', body: 'There', tag: 'ii-notification:aaaaa-aa:5', close },
+      ]);
 
       const notification = await fetchAndSettle(
         source(async () => inbox),
@@ -755,11 +797,13 @@ describe('fetchPushNotification', () => {
       removeOf(remove, 3);
     });
 
-    it("keeps the copy of an expired notification on screen in Apple's WebKit where it is the only one, and shows nothing", async () => {
+    it("closes the copy of an expired notification in Apple's WebKit, and answers the generic notification in its place", async () => {
       const { inbox, remove } = fakeApp([]);
       const { scope, getNotifications } = fakeScope(SAFARI);
       const close = vi.fn();
-      getNotifications.mockResolvedValue([{ tag: 'ii-notification:aaaaa-aa:5', close }]);
+      getNotifications.mockResolvedValue([
+        { title: 'Hi', body: 'There', tag: 'ii-notification:aaaaa-aa:5', close },
+      ]);
 
       const notification = await fetchAndSettle(
         source(async () => inbox),
@@ -768,8 +812,10 @@ describe('fetchPushNotification', () => {
       );
       await notification.settled();
 
-      expect(close).not.toHaveBeenCalled();
-      expect(notification.options.data.dismissed).toBe(true);
+      expect(close).toHaveBeenCalled();
+      expect(notification).toMatchObject(GENERIC);
+      expect(notification.options.data.dismissed).toBe(false);
+      expect(notification.options).not.toHaveProperty('silent');
       removeOf(remove, 3);
     });
 
@@ -836,6 +882,72 @@ describe('fetchPushNotification', () => {
       removeOf(remove, 3, [{ PayloadUnreachable: null }]);
     });
 
+    describe("two successive pushes in Apple's WebKit, with the first still on screen", () => {
+      /** Shows a first push of the app's notification 5, and leaves its copy on screen for the next. */
+      const showFirst = async () => {
+        const { inbox } = fakeApp([
+          { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] },
+        ]);
+        const { scope, getNotifications } = fakeScope(SAFARI);
+        const first = await fetchAndSettle(
+          source(async () => inbox),
+          push({ inbox_notification_id: 3 }),
+          scope,
+        );
+        await first.settled();
+        const copy = {
+          title: first.title,
+          body: first.options.body ?? '',
+          tag: first.options.tag ?? '',
+          data: first.options.data,
+          close: vi.fn(),
+        };
+        getNotifications.mockResolvedValue([copy]);
+        return { scope, copy };
+      };
+
+      const FIRST_AGAIN = {
+        title: 'Hi',
+        options: {
+          body: 'There',
+          tag: 'ii-notification:aaaaa-aa:5',
+          data: { canisterId: 'aaaaa-aa', id: '5', dismissed: false },
+          silent: true,
+          actions: [],
+        },
+      };
+
+      it('shows the first again, quietly, in its place where the second times out', async () => {
+        const { scope, copy } = await showFirst();
+        vi.useFakeTimers();
+
+        const fetching = fetchPushNotificationPayload(
+          source(() => new Promise<PwaNotifications>(() => undefined)),
+          push({ inbox_notification_id: 4 }),
+          scope,
+        );
+        await vi.advanceTimersByTimeAsync(8_000);
+        const second = await fetching;
+
+        expect(second).toEqual(FIRST_AGAIN);
+        expect(copy.close).toHaveBeenCalledTimes(1);
+      });
+
+      it('shows the first again, quietly, in its place where the second is gone', async () => {
+        const { scope, copy } = await showFirst();
+
+        const second = await fetchAndSettle(
+          source(async () => over(fakeService({}))),
+          push({ inbox_notification_id: 4 }),
+          scope,
+        );
+        await second.settled();
+
+        expect({ title: second.title, options: second.options }).toEqual(FIRST_AGAIN);
+        expect(copy.close).toHaveBeenCalledTimes(1);
+      });
+    });
+
     describe('closing what the app dismissed since', () => {
       const LIVE = { title: 'Hi', body: ['There'], url: [], metadata: [], dismissed: [] };
 
@@ -854,6 +966,8 @@ describe('fetchPushNotification', () => {
       }
 
       const onScreen = (id: string) => ({
+        title: `Message ${id}`,
+        body: '',
         tag: `ii-notification:aaaaa-aa:${id}`,
         data: { canisterId: 'aaaaa-aa', id, dismissed: false },
         close: vi.fn(),
@@ -869,7 +983,13 @@ describe('fetchPushNotification', () => {
         const dismissed = onScreen('6');
         const expired = onScreen('7');
         const live = onScreen('8');
-        const appsOwn = { tag: 'chat', data: { thread: '1' }, close: vi.fn() };
+        const appsOwn = {
+          title: 'Chat',
+          body: '',
+          tag: 'chat',
+          data: { thread: '1' },
+          close: vi.fn(),
+        };
         getNotifications.mockResolvedValue([dismissed, expired, live, appsOwn]);
 
         const notification = await fetchAndSettle(
@@ -890,6 +1010,8 @@ describe('fetchPushNotification', () => {
         const { inbox, content } = fakeAppAnswering({ '6': async () => [] });
         const { scope, getNotifications } = fakeScope(CHROME);
         const appsOwn = {
+          title: 'Invoice',
+          body: '',
           tag: 'invoice-reminder',
           data: { canisterId: 'aaaaa-aa', id: '6' },
           close: vi.fn(),
@@ -907,7 +1029,7 @@ describe('fetchPushNotification', () => {
         expect(content).not.toHaveBeenCalledWith(BigInt(6));
       });
 
-      it("keeps the most recent copy on screen in Apple's WebKit where every one is gone and the push shows nothing", async () => {
+      it("shows the most recent copy again, quietly, in Apple's WebKit where every one is gone and the push has nothing of its own", async () => {
         const { inbox } = fakeAppAnswering({
           '5': async () => [],
           '6': async () => [{ ...LIVE, dismissed: [true] }],
@@ -928,11 +1050,19 @@ describe('fetchPushNotification', () => {
 
         expect(older.close).toHaveBeenCalled();
         expect(own.close).toHaveBeenCalled();
-        expect(newest.close).not.toHaveBeenCalled();
-        expect(notification.options.data.dismissed).toBe(true);
+        expect(newest.close).toHaveBeenCalledTimes(1);
+        expect({ title: notification.title, options: notification.options }).toEqual({
+          title: 'Message 7',
+          options: {
+            tag: 'ii-notification:aaaaa-aa:7',
+            data: { canisterId: 'aaaaa-aa', id: '7', dismissed: false },
+            silent: true,
+            actions: [],
+          },
+        });
       });
 
-      it("keeps the last copy on screen in Apple's WebKit where an answer that arrives later finds it gone", async () => {
+      it("shows the last copy again, quietly, in Apple's WebKit, and an answer that arrives later finds it gone", async () => {
         let answer: (content: unknown[]) => void = () => undefined;
         const { inbox } = fakeAppAnswering({
           '5': async () => [],
@@ -952,11 +1082,13 @@ describe('fetchPushNotification', () => {
           scope,
         );
         expect(own.close).toHaveBeenCalled();
-        expect(notification.options.data.dismissed).toBe(true);
+        expect(slow.close).toHaveBeenCalledTimes(1);
+        expect(notification.title).toBe('Message 6');
+        expect(notification.options).toMatchObject({ silent: true, data: { dismissed: false } });
 
         answer([]);
         await notification.settled();
-        expect(slow.close).not.toHaveBeenCalled();
+        expect(slow.close).toHaveBeenCalledTimes(1);
       });
 
       it("closes every gone copy in Apple's WebKit where the push shows its own", async () => {

@@ -63,8 +63,8 @@ export interface PushNotificationData {
   metadata?: { [key: string]: NotificationMetadataValue };
   /**
    * Whether the app dismissed it or it expired, so nothing is shown. `true`
-   * only where the browser allows a push that shows nothing. In Apple's WebKit,
-   * `true` only where another notification stays on screen.
+   * only where the browser allows a push that shows nothing, so never in Apple's
+   * WebKit, which revokes the subscription after a few pushes that show nothing.
    */
   dismissed: boolean;
 }
@@ -105,7 +105,16 @@ export interface PushNotificationScope {
   readonly navigator?: { readonly userAgent: string };
   /** Absent outside a service worker, where nothing on screen can be closed. */
   readonly registration?: {
-    getNotifications(): Promise<{ readonly tag: string; readonly data?: unknown; close(): void }[]>;
+    getNotifications(): Promise<
+      {
+        readonly title: string;
+        /** Empty where the notification has no body. */
+        readonly body: string;
+        readonly tag: string;
+        readonly data?: unknown;
+        close(): void;
+      }[]
+    >;
   };
 }
 
@@ -288,11 +297,8 @@ interface Decision {
   pushTag: string | undefined;
   /** Whether copies under the push's own tag are closed. */
   closesOwn: boolean;
-  /**
-   * Whether the last notification left on screen stays there. Set where the push
-   * shows nothing in Apple's WebKit, which wants a notification for every push.
-   */
-  isKeepingOne: boolean;
+  /** The copy the push shows again in its place, which is closed with the rest. */
+  reshown?: OnScreen;
 }
 
 /**
@@ -300,8 +306,7 @@ interface Decision {
  * reaches a device only with its next wake-up. Only the app's own answer marks
  * one gone: one that could not be asked has said nothing about what is on screen.
  * Nothing is closed until `decide` says what happens to the push's own copies;
- * an answer that arrives after that closes its notification then. Where one
- * must stay on screen, the last one still open is kept.
+ * an answer that arrives after that closes its notification then.
  */
 const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnScreen[]) => {
   const gone = new Set<OnScreen>();
@@ -311,7 +316,6 @@ const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnS
 
   const close = (one: OnScreen): void => {
     if (!open.has(one)) return;
-    if (decided?.isKeepingOne === true && open.size === 1) return;
     open.delete(one);
     one.close();
   };
@@ -350,11 +354,16 @@ const askAboutOnScreen = (source: PushNotificationSource, onScreen: readonly OnS
   return {
     asked,
     isSettled: () => settled,
-    /** Closes what is known gone, and the push's own copies as `decision` says. */
+    /** Whether the app has answered by now that `one` is dismissed or expired. */
+    isKnownGone: (one: OnScreen): boolean => gone.has(one),
+    /** Closes what is known gone, the push's own copies as `decision` says, and the copy it shows again. */
     decide: (decision: Decision): void => {
       decided = decision;
       for (const one of onScreen) {
-        if (one.tag === decision.pushTag ? decision.closesOwn : gone.has(one)) close(one);
+        const isClosed =
+          one === decision.reshown ||
+          (one.tag === decision.pushTag ? decision.closesOwn : gone.has(one));
+        if (isClosed) close(one);
       }
     },
   };
@@ -488,6 +497,25 @@ const genericPayload = (scope: PushNotificationScope): NotificationPayload => ({
   options: replacing(scope, { tag: GENERIC_TAG, data: { dismissed: false } }),
 });
 
+/** Whether `one` is a notification this library answered: the app's, the generic one or the probe. */
+const isAnsweredHere = (one: OnScreen): boolean =>
+  sweptOf(one) !== undefined || one.tag === GENERIC_TAG || one.tag === PROBE_TAG;
+
+/** `one` shown again under its own tag and data, without alerting. */
+const reshowing = (one: OnScreen): NotificationPayload =>
+  marked(
+    {
+      title: one.title,
+      options: {
+        ...(one.body === '' ? {} : { body: one.body }),
+        tag: one.tag,
+        data: typeof one.data === 'object' && one.data !== null ? one.data : {},
+        silent: true,
+      },
+    },
+    false,
+  );
+
 const globalScope = (): PushNotificationScope => globalThis as unknown as PushNotificationScope;
 
 /** `resolving` within the deadline, `undefined` past it, or `null` where it failed. */
@@ -520,8 +548,14 @@ async function fetchForPush(
     (await scope.registration?.getNotifications().catch(() => undefined)) ?? [];
   const others = askAboutOnScreen(source, onScreen);
   const outcome = await resolved;
-  const { closesOwn, isKeepingOne, ...fetched } = reconcile(scope, onScreen, resolving, outcome);
-  others.decide({ pushTag: outcome?.tag, closesOwn, isKeepingOne });
+  const { closesOwn, reshown, ...fetched } = reconcile(
+    scope,
+    onScreen,
+    others.isKnownGone,
+    resolving,
+    outcome,
+  );
+  others.decide({ pushTag: outcome?.tag, closesOwn, reshown });
   // Later answers go on closing under the event's `waitUntil`.
   if (others.isSettled()) return fetched;
   return {
@@ -533,17 +567,32 @@ async function fetchForPush(
 function reconcile(
   scope: PushNotificationScope,
   onScreen: readonly OnScreen[],
+  isKnownGone: (one: OnScreen) => boolean,
   resolving: Promise<Outcome>,
   outcome: Outcome | undefined | null,
 ): Reconciled {
   const isAppleWebKit = !replacesByTag(scope);
-  // Nothing of the app's to show. Apple's WebKit wants a notification for every
-  // push, so there one already on screen stays in its place, and the generic
-  // notification is shown only where nothing is on screen.
-  const nothingToShow = (closesOwn: boolean, report?: () => Promise<unknown>): Reconciled =>
-    isAppleWebKit && onScreen.length > 0
-      ? { payload: marked(genericPayload(scope), true), report, closesOwn, isKeepingOne: true }
-      : { payload: genericPayload(scope), report, closesOwn, isKeepingOne: false };
+  // Nothing of the app's to show. Apple's WebKit counts every push during which
+  // nothing is shown, whatever is already on screen, and revokes the subscription
+  // after a few. There the most recent of this library's notifications that stays
+  // on screen is shown again in its own place, quietly, preferring one the app has
+  // not answered gone; else the generic notification, quietly where another stays.
+  const nothingToShow = (closesOwn: boolean, report?: () => Promise<unknown>): Reconciled => {
+    if (!isAppleWebKit) return { payload: genericPayload(scope), report, closesOwn };
+    const staying = onScreen.filter((one) => !(closesOwn && one.tag === outcome?.tag));
+    const answeredHere = staying.filter(isAnsweredHere);
+    const reshown = answeredHere.findLast((one) => !isKnownGone(one)) ?? answeredHere.at(-1);
+    if (reshown !== undefined) {
+      return { payload: reshowing(reshown), report, closesOwn, reshown };
+    }
+    const generic = genericPayload(scope);
+    const isSilent = staying.some((one) => !isKnownGone(one));
+    return {
+      payload: isSilent ? { ...generic, options: { ...generic.options, silent: true } } : generic,
+      report,
+      closesOwn,
+    };
+  };
 
   if (outcome === null) return nothingToShow(false);
   if (outcome === undefined) {
@@ -561,7 +610,6 @@ function reconcile(
       report: () => Promise.all([received?.(), clear?.()]),
       // Replaced in place where the tag is honoured; Apple's WebKit ignores it.
       closesOwn: isAppleWebKit,
-      isKeepingOne: false,
     };
   }
   // The app could not be asked, or the entry is gone.
@@ -569,16 +617,11 @@ function reconcile(
     return nothingToShow(false, clear === undefined ? undefined : () => clear(outcome.notShown));
   }
 
-  // Dismissed or expired: its copy goes and nothing is shown. Apple's WebKit
-  // shows a dismissed one again, quietly.
+  // Dismissed or expired: its copy goes, and nothing is shown where the browser
+  // allows it. Apple's WebKit shows a dismissed one again, quietly.
   if (isAppleWebKit) {
     if (dismissed !== undefined) {
-      return {
-        payload: marked(dismissed, false),
-        report: clear,
-        closesOwn: true,
-        isKeepingOne: false,
-      };
+      return { payload: marked(dismissed, false), report: clear, closesOwn: true };
     }
     return nothingToShow(true, clear);
   }
@@ -586,7 +629,6 @@ function reconcile(
     payload: marked(dismissed ?? genericPayload(scope), true),
     report: clear,
     closesOwn: true,
-    isKeepingOne: false,
   };
 }
 

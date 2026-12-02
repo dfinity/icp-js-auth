@@ -1351,11 +1351,13 @@ export class AuthClient {
    *
    * `options.data.dismissed` says whether to show nothing. It is `true` where
    * the app dismissed the notification or it expired, and the browser allows a
-   * push that shows nothing. Apple's WebKit wants a notification for every push,
-   * so there a dismissed notification is shown again, quietly, under its tag,
-   * and `dismissed` is `true` only where another notification stays on
-   * screen: one of the app's notifications is left open for it. The generic
-   * notification is shown there only where nothing is on screen.
+   * push that shows nothing. Apple's WebKit revokes the subscription after a few
+   * pushes during which nothing is shown, whatever is already on screen, so
+   * there `dismissed` is never `true` and every push is answered with something
+   * to show: a dismissed notification again, quietly, under its tag; else the
+   * most recent of this library's notifications on screen again, quietly, in
+   * its own place; else the generic notification, quietly where another
+   * notification stays on screen.
    *
    * `options.body` is absent where the app's notification has no body, so the
    * browser shows its title alone.
