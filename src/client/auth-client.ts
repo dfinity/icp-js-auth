@@ -1347,7 +1347,30 @@ export class AuthClient {
    *
    * Call it from the service worker's `push` listener, with an AuthClient built
    * with the page's options. Where the content cannot be read in time, it
-   * answers a generic notification, since iOS requires one for every push.
+   * answers a generic notification.
+   *
+   * `options.data.dismissed` says whether to show nothing. It is `true` where
+   * the app dismissed the notification or it expired, and the browser allows a
+   * push that shows nothing. Apple's WebKit revokes the subscription after a few
+   * pushes during which nothing is shown, whatever is already on screen, so
+   * there `dismissed` is never `true` and every push is answered with something
+   * to show: a dismissed notification again, quietly, under its tag; else the
+   * most recent of this library's notifications on screen again, quietly, in
+   * its own place; else the generic notification, quietly where another
+   * notification stays on screen.
+   *
+   * `options.body` is absent where the app's notification has no body, so the
+   * browser shows its title alone.
+   *
+   * To avoid notifying someone already looking at what a notification is
+   * about, the app decides in its canister at send time, not in the service
+   * worker. The page reports what it shows every 5 seconds while it is visible,
+   * focused and had user input in the last 60 seconds, and the canister skips
+   * sending about that to a recipient reported within the last 10 seconds.
+   *
+   * `options.actions` is empty, which keeps Chrome on Android from adding its
+   * own button to turn the site's notifications off. Pass the app's own
+   * actions after the payload's options to replace it.
    *
    * @param event - The service worker's `push` event.
    * @returns The title and options to pass to `showNotification`.
@@ -1361,6 +1384,7 @@ export class AuthClient {
    * self.addEventListener('push', (event) => {
    *   event.waitUntil((async () => {
    *     const payload = await authClient.fetchNotificationPayload(event);
+   *     if (payload.options.data.dismissed) return; // nothing to show
    *     await self.registration.showNotification(payload.title, { ...payload.options });
    *   })());
    * });

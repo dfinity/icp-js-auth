@@ -22,7 +22,9 @@ export {
   requestNotificationConsent,
 } from './notifications/notification-consent.js';
 export type {
+  NotificationAction,
   NotificationClickEvent,
+  NotificationMetadataValue,
   NotificationPayload,
   NotificationPushEvent,
   PushNotificationData,
