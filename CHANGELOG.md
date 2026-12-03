@@ -2,8 +2,14 @@
 
 ### Feat
 
+- turn notifications off on this device with unsubscribeFromNotifications (#229)
+- pass a notification's metadata to the app's service worker (#227)
 - link an installed Safari web app to Safari and repair its push subscription (#221)
 - notifications for installed web apps (#220)
+
+### Fix
+
+- replace notifications in place where the tag is honoured (#226)
 
 ## 11.2.1 (2026-11-17)
 
