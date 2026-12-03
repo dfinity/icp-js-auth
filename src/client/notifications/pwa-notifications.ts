@@ -38,6 +38,36 @@ type CandidSameDeviceLinkStatus =
   | { OtherPathMayDeliver: null }
   | { NoOtherPath: null };
 
+/**
+ * Whether this device delivers this application's notifications through the
+ * application's own service worker, for the signed-in account, in Internet
+ * Identity's terms:
+ * - `subscribed`: it does. The subscription Internet Identity holds is this
+ *   device's, and pushes to it are not unanswered past the limit.
+ * - `disabled`: the application turned it off here with
+ *   `AuthClient.unsubscribeFromNotifications`, so nothing reaches this device
+ *   until it subscribes again.
+ * - `not-subscribed`: it does not, and was not turned off.
+ */
+export type DeviceNotificationStatus = 'subscribed' | 'disabled' | 'not-subscribed';
+
+/** What Internet Identity holds for this session's browser, account and frontend. */
+type CandidSubscriptionStatus =
+  | { NotSubscribed: null }
+  | { Disabled: null }
+  | {
+      Subscribed: {
+        endpoint: string;
+        unanswered_pushes: [] | [CandidUnansweredPushes];
+      };
+    };
+
+/** What Internet Identity holds for this session's browser, account and frontend. */
+export type SubscriptionStatus =
+  | { kind: 'not-subscribed' }
+  | { kind: 'disabled' }
+  | { kind: 'subscribed'; subscription: RegisteredSubscription };
+
 /** Why the service worker could not show a notification. */
 export type NotShownReason = { PayloadUnreachable: null } | { PayloadRejected: null };
 
@@ -56,8 +86,21 @@ type SubscriptionError =
   | { EndpointInUse: null }
   | { InternalCanisterError: string };
 
+/** Why Internet Identity did not disable a subscription. */
+type DisableError =
+  | { NoSuchSession: null }
+  | { NoSuchFrontend: null }
+  | { InternalCanisterError: string };
+
 /** Why Internet Identity could not answer an inbox or status call. */
 type NotificationError = { NoSuchSession: null } | { InternalCanisterError: string };
+
+/** Fails the build where a {@link CandidSubscriptionStatus} variant has no arm. */
+const unhandledSubscriptionStatus = (status: never): never => {
+  throw new Error(
+    `Internet Identity answered an unknown subscription status: ${JSON.stringify(status)}`,
+  );
+};
 
 /** Fails the build where a {@link CandidSameDeviceLinkStatus} variant has no arm. */
 const unhandledStatus = (status: never): never => {
@@ -100,7 +143,7 @@ interface FrontendRequest {
 /** The Internet Identity methods an installed app's subscription is made of. */
 export interface PwaNotificationService {
   app_prepare_pwa_webpush_subscription(
-    request: [] | [FrontendRequest],
+    request: FrontendRequest,
   ): Promise<
     | { Ok: { vapid_public_key: Uint8Array; transport_public_key: Uint8Array } }
     | { Pending: null }
@@ -109,19 +152,12 @@ export interface PwaNotificationService {
   app_set_pwa_webpush_subscription(
     request: FrontendRequest & { subscription: [] | [SealedSubscription] },
   ): Promise<{ Ok: null } | { Err: SubscriptionError }>;
-  app_get_pwa_webpush_subscription_status(request: [] | [FrontendRequest]): Promise<
-    | {
-        Ok:
-          | []
-          | [
-              {
-                endpoint: string;
-                unanswered_pushes: [] | [CandidUnansweredPushes];
-              },
-            ];
-      }
-    | { Err: NotificationError }
-  >;
+  app_get_pwa_webpush_subscription_status(
+    request: FrontendRequest,
+  ): Promise<{ Ok: CandidSubscriptionStatus } | { Err: NotificationError }>;
+  app_disable_pwa_webpush_subscription(
+    request: FrontendRequest,
+  ): Promise<{ Ok: null } | { Pending: null } | { Err: DisableError }>;
   app_get_pwa_notification(request: { inbox_notification_id: bigint }): Promise<
     | {
         Ok: {
@@ -161,6 +197,11 @@ const idlFactory: IDL.InterfaceFactory = ({ IDL }) => {
     EndpointInUse: IDL.Null,
     InternalCanisterError: IDL.Text,
   });
+  const DisableError = IDL.Variant({
+    NoSuchSession: IDL.Null,
+    NoSuchFrontend: IDL.Null,
+    InternalCanisterError: IDL.Text,
+  });
   const NotificationError = IDL.Variant({
     NoSuchSession: IDL.Null,
     InternalCanisterError: IDL.Text,
@@ -175,7 +216,7 @@ const idlFactory: IDL.InterfaceFactory = ({ IDL }) => {
   const NotShownReason = IDL.Variant({ PayloadUnreachable: IDL.Null, PayloadRejected: IDL.Null });
   return IDL.Service({
     app_prepare_pwa_webpush_subscription: IDL.Func(
-      [IDL.Opt(FrontendRequest)],
+      [FrontendRequest],
       [
         IDL.Variant({
           Ok: IDL.Record({
@@ -206,19 +247,26 @@ const idlFactory: IDL.InterfaceFactory = ({ IDL }) => {
       [],
     ),
     app_get_pwa_webpush_subscription_status: IDL.Func(
-      [IDL.Opt(FrontendRequest)],
+      [FrontendRequest],
       [
         IDL.Variant({
-          Ok: IDL.Opt(
-            IDL.Record({
+          Ok: IDL.Variant({
+            NotSubscribed: IDL.Null,
+            Disabled: IDL.Null,
+            Subscribed: IDL.Record({
               endpoint: IDL.Text,
               unanswered_pushes: IDL.Opt(UnansweredPushes),
             }),
-          ),
+          }),
           Err: NotificationError,
         }),
       ],
       ['query'],
+    ),
+    app_disable_pwa_webpush_subscription: IDL.Func(
+      [FrontendRequest],
+      [IDL.Variant({ Ok: IDL.Null, Pending: IDL.Null, Err: DisableError })],
+      [],
     ),
     app_get_pwa_notification: IDL.Func(
       [IDL.Record({ inbox_notification_id: IDL.Nat64 })],
@@ -290,7 +338,8 @@ export class NotificationsNotAllowedError extends Error {
 }
 
 const unwrapSubscription = <T>(
-  result: { Ok: T } | { Err: PrepareError | SubscriptionError },
+  result: { Ok: T } | { Err: PrepareError | SubscriptionError | DisableError },
+  failed = 'Internet Identity could not register this push subscription',
 ): T => {
   if ('Ok' in result) return result.Ok;
   const error = result.Err;
@@ -304,9 +353,7 @@ const unwrapSubscription = <T>(
     throw new Error('Internet Identity no longer holds the key this subscription was sealed to');
   }
   const detail = error.InternalCanisterError;
-  throw new Error(
-    `Internet Identity could not register this push subscription${detail === '' ? '' : `: ${detail}`}`,
-  );
+  throw new Error(`${failed}${detail === '' ? '' : `: ${detail}`}`);
 };
 
 const unwrapNotification = <T>(
@@ -322,10 +369,30 @@ const unwrapNotification = <T>(
 /** How much longer each ask after the first waits than the one before it. */
 const PREPARE_RETRY_STEP_MS = 1_000;
 
-/** Enough asks to outlast Internet Identity fetching its VAPID key or drawing randomness. */
+/**
+ * Enough asks to outlast Internet Identity fetching its VAPID key, drawing
+ * randomness, or reading an application's alternative origins.
+ */
 const PREPARE_ATTEMPTS = 4;
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * `ask`'s first answer that is not Pending, asked again with a growing wait
+ * while Internet Identity answers Pending, or `undefined` where it still does
+ * after the last attempt.
+ */
+const pastPending = async <T>(
+  ask: () => Promise<T | { Pending: null }>,
+): Promise<Exclude<T, { Pending: null }> | undefined> => {
+  for (let attempt = 0; attempt < PREPARE_ATTEMPTS; attempt++) {
+    if (attempt > 0) await wait(attempt * PREPARE_RETRY_STEP_MS);
+    const response = await ask();
+    if (typeof response === 'object' && response !== null && 'Pending' in response) continue;
+    return response as Exclude<T, { Pending: null }>;
+  }
+  return undefined;
+};
 
 /** The subscription Internet Identity delivers to for this session's browser, account and frontend. */
 export interface RegisteredSubscription {
@@ -389,17 +456,17 @@ export class PwaNotifications {
    * answers Pending: it is still fetching its VAPID key or drawing randomness.
    */
   async prepare(): Promise<SubscriptionKeys> {
-    for (let attempt = 0; attempt < PREPARE_ATTEMPTS; attempt++) {
-      if (attempt > 0) await wait(attempt * PREPARE_RETRY_STEP_MS);
-      const response = await this.#service.app_prepare_pwa_webpush_subscription([this.#frontend]);
-      if ('Pending' in response) continue;
-      const keys = unwrapSubscription(response);
-      return {
-        vapidPublicKey: new Uint8Array(keys.vapid_public_key),
-        transportPublicKey: new Uint8Array(keys.transport_public_key),
-      };
+    const response = await pastPending(() =>
+      this.#service.app_prepare_pwa_webpush_subscription(this.#frontend),
+    );
+    if (response === undefined) {
+      throw new Error('Internet Identity is not ready to hand out subscription keys yet');
     }
-    throw new Error('Internet Identity is not ready to hand out subscription keys yet');
+    const keys = unwrapSubscription(response);
+    return {
+      vapidPublicKey: new Uint8Array(keys.vapid_public_key),
+      transportPublicKey: new Uint8Array(keys.transport_public_key),
+    };
   }
 
   /** Registers this device's subscription, or removes it where `subscription` is `null`. */
@@ -413,17 +480,52 @@ export class PwaNotifications {
   }
 
   /**
+   * Marks this device's subscription disabled: Internet Identity sends nothing
+   * to it, and still keeps its own path on this device quiet. A later
+   * {@link set} registers a fresh, enabled one.
+   *
+   * Asked again while Internet Identity answers Pending, as it does until it has
+   * read the application's alternative origins, so the opt-out is recorded.
+   */
+  async disable(): Promise<void> {
+    const response = await pastPending(() =>
+      this.#service.app_disable_pwa_webpush_subscription(this.#frontend),
+    );
+    if (response === undefined) {
+      throw new Error('Internet Identity is not ready to disable this push subscription yet');
+    }
+    unwrapSubscription(response, 'Internet Identity could not disable this push subscription');
+  }
+
+  /**
    * The subscription Internet Identity delivers to for this session's browser,
    * account and frontend, or `undefined` where it holds none for them.
    */
   async registeredSubscription(): Promise<RegisteredSubscription | undefined> {
-    const [status] = unwrapNotification(
-      await this.#service.app_get_pwa_webpush_subscription_status([this.#frontend]),
+    const status = await this.subscriptionStatus();
+    return status.kind === 'subscribed' ? status.subscription : undefined;
+  }
+
+  /**
+   * What Internet Identity holds for this session's browser, account and
+   * frontend: a subscription, one the application disabled, or nothing.
+   */
+  async subscriptionStatus(): Promise<SubscriptionStatus> {
+    const status = unwrapNotification(
+      await this.#service.app_get_pwa_webpush_subscription_status(this.#frontend),
       'Internet Identity could not read this subscription',
     );
-    if (status === undefined) return undefined;
-    const [unanswered] = status.unanswered_pushes;
-    return { endpoint: status.endpoint, isPastLimit: unanswered?.is_past_limit === true };
+    if ('NotSubscribed' in status) return { kind: 'not-subscribed' };
+    if ('Disabled' in status) return { kind: 'disabled' };
+    if ('Subscribed' in status) {
+      const { endpoint, unanswered_pushes } = status.Subscribed;
+      const [unanswered] = unanswered_pushes;
+      return {
+        kind: 'subscribed',
+        subscription: { endpoint, isPastLimit: unanswered?.is_past_limit === true },
+      };
+    }
+    return unhandledSubscriptionStatus(status);
   }
 
   /** The entry a wake-up named, empty where it is gone. */
@@ -686,6 +788,15 @@ export async function savedVapidKey(): Promise<Uint8Array | undefined> {
 export async function saveVapidKey(vapidPublicKey: Uint8Array): Promise<void> {
   const db = await IdbKeyVal.create(VAPID_KEY_DB);
   await db.set(VAPID_KEY, vapidPublicKey);
+}
+
+/**
+ * Forgets the VAPID key this origin's push subscription was bound to, so
+ * nothing subscribes it again until `AuthClient.subscribeToNotifications` runs.
+ */
+export async function forgetVapidKey(): Promise<void> {
+  const db = await IdbKeyVal.create(VAPID_KEY_DB);
+  await db.remove(VAPID_KEY);
 }
 
 /** Internet Identity's page that claims a same-device link from Safari. */

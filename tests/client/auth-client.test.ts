@@ -27,8 +27,10 @@ import { MemoryCredentialStorage } from '../../src/client/credentials/memory-cre
 import { IdbKeyVal } from '../../src/client/db.ts';
 import { NotificationsUnsupportedError } from '../../src/client/notifications/notification-consent.ts';
 import {
+  type DeviceNotificationStatus,
   NotificationsNotAllowedError,
   PwaNotifications,
+  type SubscriptionStatus,
   savedVapidKey,
   saveVapidKey,
 } from '../../src/client/notifications/pwa-notifications.ts';
@@ -1074,6 +1076,31 @@ describe('AuthClient signIn', () => {
     await client.signIn();
 
     expect(transport.requests[0].params?.icrc95DerivationOrigin).toBe('https://example.com');
+  });
+
+  it('should say so where it signs in as an installed web app of Safari', async () => {
+    Object.defineProperty(navigator, 'standalone', { configurable: true, value: true });
+    try {
+      const client = track(new AuthClient());
+      const transport = FakeTransport.last();
+      handleSignIn(transport);
+
+      await client.signIn();
+
+      expect(transport.requests[0].params?.installedApp).toBe(true);
+    } finally {
+      Reflect.deleteProperty(navigator, 'standalone');
+    }
+  });
+
+  it('should omit installedApp where it signs in from the browser', async () => {
+    const client = track(new AuthClient());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
+
+    await client.signIn();
+
+    expect(transport.requests[0].params).not.toHaveProperty('installedApp');
   });
 
   it('should persist the key and its delegation as one record after sign-in', async () => {
@@ -3097,12 +3124,21 @@ describe("AuthClient and this origin's push subscription", () => {
         ? undefined
         : { endpoint: held, isPastLimit: isPastLimit && held === registered },
     );
+    const subscriptionStatus = vi.fn(async (): Promise<SubscriptionStatus> => {
+      const subscription = await registeredSubscription();
+      return subscription === undefined
+        ? { kind: 'not-subscribed' }
+        : { kind: 'subscribed', subscription };
+    });
+    const disable = vi.fn(async () => undefined);
     const create = vi.spyOn(PwaNotifications, 'create').mockResolvedValue({
       prepare,
       set,
       registeredSubscription,
+      subscriptionStatus,
+      disable,
     } as unknown as PwaNotifications);
-    return { set, prepare, registeredSubscription, create };
+    return { set, prepare, registeredSubscription, subscriptionStatus, disable, create };
   }
 
   /**
@@ -3190,6 +3226,99 @@ describe("AuthClient and this origin's push subscription", () => {
 
       await expect(client.subscribeToNotifications()).rejects.toThrow('interactive: false');
       expect(requestPermission).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('unsubscribeFromNotifications', () => {
+    it('disables this device at Internet Identity, unsubscribes it, and forgets the VAPID key', async () => {
+      const { subscription } = serviceWorker('granted');
+      const client = await signedIn('unsubscribes');
+      await saveVapidKey(VAPID);
+      const { disable, set } = fakeCalls('https://push.example/1');
+
+      await client.unsubscribeFromNotifications();
+
+      expect(disable).toHaveBeenCalledTimes(1);
+      expect(set).not.toHaveBeenCalled();
+      expect(subscription.unsubscribe).toHaveBeenCalled();
+      await expect(savedVapidKey()).resolves.toBeUndefined();
+    });
+
+    it('changes nothing on this device where Internet Identity refuses', async () => {
+      const { subscription } = serviceWorker('granted');
+      const client = await signedIn('unsubscribe-refused');
+      await saveVapidKey(VAPID);
+      const { disable } = fakeCalls('https://push.example/1');
+      disable.mockRejectedValue(new SessionGoneError());
+
+      await expect(client.unsubscribeFromNotifications()).rejects.toThrow(SessionGoneError);
+
+      expect(subscription.unsubscribe).not.toHaveBeenCalled();
+      await expect(savedVapidKey()).resolves.toEqual(VAPID);
+    });
+
+    it('forgets the VAPID key where unsubscribing the browser fails after Internet Identity disabled it', async () => {
+      const { subscription } = serviceWorker('granted');
+      const client = await signedIn('unsubscribe-browser-fails');
+      await saveVapidKey(VAPID);
+      fakeCalls('https://push.example/1');
+      subscription.unsubscribe.mockRejectedValue(new Error('unsubscribe failed'));
+
+      await expect(client.unsubscribeFromNotifications()).rejects.toThrow('unsubscribe failed');
+
+      await expect(savedVapidKey()).resolves.toBeUndefined();
+    });
+
+    it('throws SessionGoneError where this origin holds no session', async () => {
+      serviceWorker('granted');
+      const client = track(new AuthClient({ namespace: 'unsubscribe-signed-out' }));
+      const { disable } = fakeCalls();
+
+      await expect(client.unsubscribeFromNotifications()).rejects.toThrow(SessionGoneError);
+      expect(disable).not.toHaveBeenCalled();
+    });
+
+    it('is not undone by the pushsubscriptionchange listener', async () => {
+      const { getSubscription } = serviceWorker('granted');
+      const client = await signedIn('unsubscribe-then-subscription-change');
+      await saveVapidKey(VAPID);
+      const { create } = fakeCalls('https://push.example/1');
+      await client.unsubscribeFromNotifications();
+      getSubscription.mockResolvedValue(null);
+      create.mockClear();
+
+      await client.subscribeToNotifications({ interactive: false });
+
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('is not undone by a later sign-in', async () => {
+      const { subscribe } = serviceWorker('granted');
+      const client = await signedIn('unsubscribe-then-sign-in');
+      await saveVapidKey(VAPID);
+      const { create, set } = fakeCalls('https://push.example/1');
+      await client.unsubscribeFromNotifications();
+      create.mockClear();
+
+      await signedIn('unsubscribe-then-sign-in-again');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(create).not.toHaveBeenCalled();
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(set).not.toHaveBeenCalled();
+    });
+
+    it('is undone by a tap on subscribeToNotifications', async () => {
+      serviceWorker('granted');
+      const client = await signedIn('unsubscribe-then-subscribe');
+      await saveVapidKey(VAPID);
+      const { set } = fakeCalls('https://push.example/1');
+      await client.unsubscribeFromNotifications();
+
+      await expect(client.subscribeToNotifications()).resolves.toBe('granted');
+
+      expect(set).toHaveBeenCalledTimes(1);
+      await expect(savedVapidKey()).resolves.toEqual(VAPID);
     });
   });
 
@@ -3581,6 +3710,254 @@ describe("AuthClient and this origin's push subscription", () => {
         notification: { data: { canisterId: II_CANISTER.toText(), id: '1' } },
       } as unknown as Parameters<AuthClient['markNotificationOpened']>[0]),
     ).rejects.toThrow(SessionGoneError);
+  });
+
+  describe('getDeviceNotificationStatus', () => {
+    const THIS_DEVICE = 'https://push.example/1';
+    const subscribed = (endpoint: string, isPastLimit = false): SubscriptionStatus => ({
+      kind: 'subscribed',
+      subscription: { endpoint, isPastLimit },
+    });
+
+    it.each<{
+      name: string;
+      atInternetIdentity?: SubscriptionStatus;
+      held?: 'this device' | 'none';
+      isSignedIn?: boolean;
+      hasWebPush?: boolean;
+      expected: DeviceNotificationStatus | (new (message: string) => Error);
+    }>([
+      { name: 'disabled', atInternetIdentity: { kind: 'disabled' }, expected: 'disabled' },
+      {
+        name: 'not subscribed',
+        atInternetIdentity: { kind: 'not-subscribed' },
+        expected: 'not-subscribed',
+      },
+      {
+        name: "subscribed with this device's endpoint",
+        atInternetIdentity: subscribed(THIS_DEVICE),
+        expected: 'subscribed',
+      },
+      {
+        name: 'subscribed where this device holds no push subscription',
+        atInternetIdentity: subscribed(THIS_DEVICE),
+        held: 'none',
+        expected: 'not-subscribed',
+      },
+      {
+        name: "subscribed with another device's endpoint",
+        atInternetIdentity: subscribed('https://push.example/other'),
+        expected: 'not-subscribed',
+      },
+      {
+        name: "subscribed with this device's endpoint, unanswered past the limit",
+        atInternetIdentity: subscribed(THIS_DEVICE, true),
+        expected: 'not-subscribed',
+      },
+      { name: 'signed out', isSignedIn: false, expected: SessionGoneError },
+      { name: 'without Web Push', hasWebPush: false, expected: NotificationsUnsupportedError },
+    ])(
+      'answers $name',
+      async ({
+        name,
+        atInternetIdentity,
+        held = 'this device',
+        isSignedIn = true,
+        hasWebPush = true,
+        expected,
+      }) => {
+        const { getSubscription } = serviceWorker('granted');
+        if (held === 'none') getSubscription.mockResolvedValue(null);
+        if (!hasWebPush) vi.stubGlobal('PushManager', undefined);
+        const namespace = `device-status-${name}`;
+        const client = isSignedIn
+          ? await signedIn(namespace)
+          : track(new AuthClient({ namespace }));
+        const { subscriptionStatus } = fakeCalls();
+        if (atInternetIdentity !== undefined) {
+          subscriptionStatus.mockResolvedValue(atInternetIdentity);
+        }
+
+        const status = client.getDeviceNotificationStatus();
+
+        if (typeof expected === 'string') await expect(status).resolves.toBe(expected);
+        else await expect(status).rejects.toThrow(expected);
+      },
+    );
+  });
+
+  describe('requestNotificationConsent', () => {
+    /**
+     * A sign-in with a `returnTo` and a consent answered in the same ceremony,
+     * the sign-in holding back its session until `store` is called. The consent
+     * is answered once `consent` settles, and asked for first where `isConsentFirst`.
+     */
+    async function inOneCeremony(
+      namespace: string,
+      consent: JsonRpcBody | Promise<JsonRpcBody>,
+      isConsentFirst = false,
+    ) {
+      const storage = spyStorage();
+      let store: () => void = () => undefined;
+      const stored = new Promise<void>((resolve) => {
+        store = resolve;
+      });
+      const write = vi.mocked(storage.set).getMockImplementation();
+      vi.mocked(storage.set).mockImplementation(async (slot, credential) => {
+        if (slot === slotsFor(namespace).session) await stored;
+        await write?.(slot, credential);
+      });
+      const replace = vi.fn();
+      vi.stubGlobal('location', {
+        replace,
+        reload: vi.fn(),
+        href: 'http://localhost/sign-in',
+        origin: 'http://localhost',
+      });
+      const client = track(new AuthClient({ namespace, credentialStorage: storage }));
+      const transport = FakeTransport.last();
+      handleSignIn(transport);
+      transport.onRequest(async (req) => {
+        if (req.method !== 'ii_notification_consent') return;
+        if (req.id === undefined || req.id === null) return;
+        return { jsonrpc: '2.0', id: req.id, ...(await consent) };
+      });
+      const consentingFirst = isConsentFirst ? client.requestNotificationConsent() : undefined;
+      const signingIn = client.signIn({ returnTo: '/app' });
+      const consenting = consentingFirst ?? client.requestNotificationConsent();
+      await vi.waitFor(() =>
+        expect(storage.set).toHaveBeenCalledWith(slotsFor(namespace).session, expect.anything()),
+      );
+      return { signingIn, consenting, store, replace };
+    }
+
+    it('restores the subscription without asking once a sign-in in the same ceremony stored its session, before it leaves the page', async () => {
+      const { requestPermission, getRegistration, registration } = serviceWorker('granted');
+      await saveVapidKey(VAPID);
+      const { prepare, set } = fakeCalls();
+      let refused: () => void = () => undefined;
+      const isRefused = new Promise<void>((resolve) => {
+        refused = resolve;
+      });
+      // The sign-in's own restore asks first and is refused, as Internet Identity
+      // refuses before consent; the consent's restore queues behind it.
+      prepare.mockImplementationOnce(async () => {
+        refused();
+        throw new NotificationsNotAllowedError();
+      });
+      getRegistration.mockImplementationOnce(async () => {
+        await isRefused;
+        return registration;
+      });
+      const { signingIn, consenting, store, replace } = await inOneCeremony(
+        'consent-before-the-session-is-stored',
+        { result: { granted: true } },
+      );
+      const atLeaving = { prepares: 0, sets: 0 };
+      replace.mockImplementation(() => {
+        atLeaving.prepares = prepare.mock.calls.length;
+        atLeaving.sets = set.mock.calls.length;
+      });
+      await settle();
+      expect(getRegistration).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+
+      store();
+      await expect(consenting).resolves.toEqual({ granted: true });
+      await signingIn;
+
+      expect(replace).toHaveBeenCalledWith('http://localhost/app');
+      // The sign-in's refused restore, and the consent's, which registers, before leaving.
+      expect(atLeaving).toEqual({ prepares: 2, sets: 1 });
+      expect(requestPermission).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['after', false],
+      ['before', true],
+    ])(
+      'waits, before it leaves the page, for a consent asked for %s it and answered once its session is stored',
+      async (_order, isConsentFirst) => {
+        const { requestPermission } = serviceWorker('granted');
+        await saveVapidKey(VAPID);
+        const { prepare, set } = fakeCalls();
+        // The sign-in's own restore is refused, as Internet Identity refuses before consent.
+        prepare.mockRejectedValueOnce(new NotificationsNotAllowedError());
+        let answer: () => void = () => undefined;
+        const answered = new Promise<JsonRpcBody>((resolve) => {
+          answer = () => resolve({ result: { granted: true } });
+        });
+        const { signingIn, consenting, store, replace } = await inOneCeremony(
+          `consent-answered-late-${isConsentFirst}`,
+          answered,
+          isConsentFirst,
+        );
+        const atLeaving = { prepares: 0, sets: 0 };
+        replace.mockImplementation(() => {
+          atLeaving.prepares = prepare.mock.calls.length;
+          atLeaving.sets = set.mock.calls.length;
+        });
+
+        store();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+        await settle();
+        expect(replace).not.toHaveBeenCalled();
+
+        answer();
+        await expect(consenting).resolves.toEqual({ granted: true });
+        await signingIn;
+
+        expect(replace).toHaveBeenCalledWith('http://localhost/app');
+        expect(atLeaving).toEqual({ prepares: 2, sets: 1 });
+        expect(requestPermission).not.toHaveBeenCalled();
+      },
+    );
+
+    it('restores nothing where consent is refused', async () => {
+      serviceWorker('granted');
+      await saveVapidKey(VAPID);
+      const { prepare } = fakeCalls();
+      const { signingIn, consenting, store } = await inOneCeremony('consent-refused', {
+        result: { granted: false },
+      });
+
+      store();
+      await expect(consenting).resolves.toEqual({ granted: false });
+      await signingIn;
+      await settle();
+
+      // The sign-in's own restore, and nothing for the consent.
+      expect(prepare).toHaveBeenCalledTimes(1);
+    });
+
+    it('restores nothing where no VAPID key is saved, as after unsubscribing', async () => {
+      const { subscribe } = serviceWorker('granted');
+      const { create } = fakeCalls();
+      const { signingIn, consenting, store } = await inOneCeremony('consent-without-a-key', {
+        result: { granted: true },
+      });
+
+      store();
+      await expect(consenting).resolves.toEqual({ granted: true });
+      await signingIn;
+      await settle();
+
+      expect(create).not.toHaveBeenCalled();
+      expect(subscribe).not.toHaveBeenCalled();
+    });
+
+    it('answers with the consent where restoring fails', async () => {
+      serviceWorker('granted');
+      const client = await signedIn('consent-restore-fails');
+      await saveVapidKey(VAPID);
+      const create = vi
+        .spyOn(PwaNotifications, 'create')
+        .mockRejectedValue(new Error('the canister is down'));
+      handleNotificationConsent(FakeTransport.last());
+
+      await expect(client.requestNotificationConsent()).resolves.toEqual({ granted: true });
+      expect(create).toHaveBeenCalled();
+    });
   });
 
   it('calls nothing on a load that restores the session', async () => {
