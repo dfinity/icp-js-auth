@@ -60,10 +60,10 @@
     "vitest": "5.0.5"
   },
   "peerDependencies": {
-    "@icp-sdk/core": "^6"
+    "@icp-sdk/core": "^6.1.0"
   },
   "dependencies": {
-    "@icp-sdk/signer": "^6.1.1",
+    "@icp-sdk/signer": "^7.0.0",
     "idb": "^8.0.4"
   }
 }

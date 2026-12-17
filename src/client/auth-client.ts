@@ -16,6 +16,7 @@ import { PostMessageTransport, UrlTransport } from '@icp-sdk/signer/web';
 import { fromBase64, toBase64 } from './base64.js';
 import type { Credential, CredentialStorage } from './credentials/credential-storage.js';
 import { IdbCredentialStorage } from './credentials/idb-credential-storage.js';
+import { readDeclaredDerivationOrigin } from './derivation-origin.js';
 import { watchActivity, watchForeground } from './foreground-refresh.js';
 import {
   NotificationConsent,
@@ -184,7 +185,9 @@ export interface AuthClientBaseOptions {
   agentOptions?: Omit<HttpAgentOptions, 'identity'>;
 
   /**
-   * Derivation origin for the identity provider.
+   * Derivation origin for the identity provider. When omitted, the client reads
+   * the one this page's origin declares at `/.well-known/ii-derivation-origin`,
+   * and uses the page's own origin when it declares none.
    * @see https://github.com/dfinity/internet-identity/blob/main/docs/internet-identity-spec.adoc
    */
   derivationOrigin?: string | URL;
@@ -571,6 +574,7 @@ export class AuthClient {
       );
       // The SSO ceremony starts before a delegation is requested, so the
       // channel carries the derivation origin too late to resolve the client.
+      // A declared one is added once it is read, below.
       if (options.derivationOrigin !== undefined) {
         identityProviderUrl.searchParams.set(
           'derivationOrigin',
@@ -605,32 +609,52 @@ export class AuthClient {
       identityProviderUrl.searchParams.set('resumable', 'true');
     }
 
+    // An SSO client reading its derivation origin from the file has an authorize
+    // URL only once the read is done, which the transport waits for.
+    let resolveAuthorizeUrl: ((authorizeUrl: string) => void) | undefined;
+    const url =
+      options.ssoDomain !== undefined && options.derivationOrigin === undefined
+        ? new Promise<string>((resolve) => {
+            resolveAuthorizeUrl = resolve;
+          })
+        : identityProviderUrl.toString();
+
     const transport =
       options.transport === 'redirect'
         ? new UrlTransport({
-            url: identityProviderUrl.toString(),
+            url,
             // The callback is this page: a fresh visit starts the flow and the
             // provider's return lands back here to replay it. Drop any query
             // and fragment so it stays stable across the redirect.
             callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
           })
         : new PostMessageTransport({
-            url: identityProviderUrl.toString(),
+            url,
             windowOpenerFeatures: options.windowOpenerFeatures,
           });
     this.#urlTransport = transport instanceof UrlTransport ? transport : undefined;
 
-    this.#signer = new Signer({
-      transport,
-      // Journal the derivation origin so it survives the top-level redirect: the
-      // return load reconstructs this client from a query-less callback URL, so
-      // `options.derivationOrigin` (like the identity provider) is no longer
-      // available — the memoized value replays from the journal instead.
-      // `memoize` returns synchronously for a synchronous producer, so the value
-      // is usable directly here; in the window flow it is a passthrough that runs
-      // the producer without persisting anything.
-      derivationOrigin: this.memoize(() => options.derivationOrigin?.toString()),
-    });
+    // Journal the derivation origin so it survives the top-level redirect: the
+    // return load reconstructs this client from a query-less callback URL, so
+    // `options.derivationOrigin` (like the identity provider) is no longer
+    // available — the memoized value replays from the journal instead, and a
+    // declared one is not read again. In the window flow `memoize` is a
+    // passthrough that runs the producer without persisting anything.
+    const derivationOrigin =
+      options.derivationOrigin !== undefined
+        ? this.memoize(() => options.derivationOrigin?.toString())
+        : this.memoize(() => readDeclaredDerivationOrigin());
+    if (resolveAuthorizeUrl !== undefined) {
+      const resolve = resolveAuthorizeUrl;
+      void Promise.resolve(derivationOrigin).then((declaredOrigin) => {
+        if (declaredOrigin !== undefined) {
+          identityProviderUrl.searchParams.set('derivationOrigin', declaredOrigin);
+        }
+        resolve(identityProviderUrl.toString());
+      });
+    }
+
+    this.#signer = new Signer({ transport, derivationOrigin });
 
     // Eagerly start restoring a previous session from storage.
     // The result is awaited in getIdentity() before returning.
@@ -1051,7 +1075,6 @@ export class AuthClient {
         // by what the user chooses at consent and by an organization's cap.
         maxTimeToLive: options?.maxTimeToLive,
         maxTimeToIdle: options?.maxTimeToIdle,
-        derivationOrigin: this.#options.derivationOrigin?.toString(),
         installedApp: isSafariInstalledApp(),
       })),
     );
@@ -1376,11 +1399,8 @@ export class AuthClient {
     this.#beginInteraction();
     let status: NotificationConsentStatus;
     try {
-      const response = sendConsentRequest(
-        this.#signer,
-        this.#options.derivationOrigin?.toString(),
-        isSafariInstalledApp(),
-      );
+      // The signer adds the derivation origin to every request it sends.
+      const response = sendConsentRequest(this.#signer, undefined, isSafariInstalledApp());
       this.#takeChannelLock();
       status = await response;
     } finally {

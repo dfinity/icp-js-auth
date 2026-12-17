@@ -922,9 +922,9 @@ describe('AuthClient', () => {
     expect(identity.getPrincipal().isAnonymous()).toBe(false);
   });
 
-  it('should pass a normalized sso search param to the transport', () => {
+  it('should pass a normalized sso search param to the transport', async () => {
     track(new AuthClient({ ssoDomain: ' DFINITY.org ' }));
-    const url = new URL(FakeTransport.last().options.url ?? '');
+    const url = new URL((await FakeTransport.last().options.url) ?? '');
     expect(url.searchParams.get('sso')).toBe('dfinity.org');
   });
 
@@ -934,13 +934,13 @@ describe('AuthClient', () => {
     expect(url.searchParams.has('sso')).toBe(false);
   });
 
-  it('should report an ssoDomain that is not a bare domain as invalid, and pass it on as typed', () => {
+  it('should report an ssoDomain that is not a bare domain as invalid, and pass it on as typed', async () => {
     const client = track(new AuthClient({ ssoDomain: ' https://dfinity.org ' }));
     expect(client.getSsoStatus()).toEqual({
       state: 'invalid',
       reason: 'ssoDomain "https://dfinity.org" has a scheme',
     });
-    const url = new URL(FakeTransport.last().options.url ?? '');
+    const url = new URL((await FakeTransport.last().options.url) ?? '');
     expect(url.searchParams.get('sso')).toBe('https://dfinity.org');
   });
 
@@ -1076,6 +1076,17 @@ describe('AuthClient signIn', () => {
     await client.signIn();
 
     expect(transport.requests[0].params?.icrc95DerivationOrigin).toBe('https://example.com');
+  });
+
+  it('should send no derivation origin where the page declares none', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 404 })));
+    const client = track(new AuthClient());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
+
+    await client.signIn();
+
+    expect(transport.requests[0].params).not.toHaveProperty('icrc95DerivationOrigin');
   });
 
   it('should say so where it signs in as an installed web app of Safari', async () => {
