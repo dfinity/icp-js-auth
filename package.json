@@ -60,7 +60,7 @@
     "vitest": "5.0.5"
   },
   "peerDependencies": {
-    "@icp-sdk/core": "^6"
+    "@icp-sdk/core": "^6.1.0"
   },
   "dependencies": {
     "@icp-sdk/signer": "file:vendor/icp-sdk-signer-6.1.1-pr75.tgz",
