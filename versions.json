@@ -1,7 +1,12 @@
 [
   {
     "path": "latest",
-    "label": "Latest (v11.3.0)"
+    "label": "Latest (v12.0.0)"
+  },
+  {
+    "path": "v12.0",
+    "label": "v12.0",
+    "versionInTitle": "v12.0.0"
   },
   {
     "path": "v11.3",
