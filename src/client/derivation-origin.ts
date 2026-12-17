@@ -18,7 +18,16 @@ const READ_TIMEOUT_MILLIS = 3_000;
  */
 const MAX_FILE_BYTES = 512;
 
-/** A read of the declared derivation origin, and its value once it has resolved. */
+/**
+ * Where the last declaration read is kept, so the next page load can use it
+ * without waiting for the file. An empty string means the page declared none.
+ */
+const CACHE_KEY = 'icp-sdk-auth:declared-derivation-origin';
+
+/** The outcome of reading the file: what it declares, or that it could not be read. */
+type FileRead = { readable: true; declaredOrigin: string | undefined } | { readable: false };
+
+/** The declared derivation origin on this page load, and how it was obtained. */
 interface DeclaredDerivationOriginRead {
   promise: Promise<string | undefined>;
   settled: boolean;
@@ -26,30 +35,46 @@ interface DeclaredDerivationOriginRead {
 }
 
 /**
- * The read of the declared derivation origin on this page load, shared by every
- * client on the page: the page's origin, and so the file, is the same for all of
- * them. `settled` turns true once the read has resolved, so later callers get
+ * The declared derivation origin on this page load, shared by every client on
+ * the page so they all agree: the page's origin, and so the file, is the same
+ * for all of them. `settled` is true once the value is known, so callers get
  * `declaredOrigin` directly instead of a promise.
  */
 let declaredDerivationOriginRead: DeclaredDerivationOriginRead | undefined;
 
 /**
  * The derivation origin this page's origin declares at
- * {@link DERIVATION_ORIGIN_PATH}, read once per page load and shared by every
- * caller: the value itself once the read has resolved, a promise of it before.
- * Resolves `undefined` when the page declares none: a missing file, a body that
- * isn't one origin, a page with no origin, or a read that fails or takes longer
- * than {@link READ_TIMEOUT_MILLIS}.
+ * {@link DERIVATION_ORIGIN_PATH}, known once per page load and shared by every
+ * caller: the value itself once known, a promise of it before.
+ *
+ * Where an earlier page load cached a declaration, this page uses it at once,
+ * and the file is read in the background only to refresh the cache for the next
+ * page load. Otherwise this page waits for the read. A file that is missing or
+ * isn't one origin declares nothing; a read that fails or takes longer than
+ * {@link READ_TIMEOUT_MILLIS} declares nothing too, but leaves the cache as it
+ * was.
  */
 export const readDeclaredDerivationOrigin = ():
   | string
   | undefined
   | Promise<string | undefined> => {
   if (declaredDerivationOriginRead === undefined) {
-    const read: DeclaredDerivationOriginRead = {
-      promise: fetchDeclaredDerivationOrigin(),
-      settled: false,
-    };
+    const fileRead = readFile().then((result) => {
+      if (result.readable) {
+        writeCache(result.declaredOrigin);
+      }
+      return result;
+    });
+    const cached = readCache();
+    const read: DeclaredDerivationOriginRead =
+      cached === undefined
+        ? {
+            promise: fileRead.then((result) =>
+              result.readable ? result.declaredOrigin : undefined,
+            ),
+            settled: false,
+          }
+        : { promise: Promise.resolve(cached.declaredOrigin), settled: true, ...cached };
     void read.promise.then((declaredOrigin) => {
       read.declaredOrigin = declaredOrigin;
       read.settled = true;
@@ -62,13 +87,44 @@ export const readDeclaredDerivationOrigin = ():
 };
 
 /**
- * Fetches the derivation origin this page's origin declares at
- * {@link DERIVATION_ORIGIN_PATH}, or `undefined` when it declares none.
+ * The declaration an earlier page load cached, or `undefined` when there is
+ * none or storage is unavailable.
  */
-const fetchDeclaredDerivationOrigin = async (): Promise<string | undefined> => {
+const readCache = (): { declaredOrigin: string | undefined } | undefined => {
+  try {
+    const value = globalThis.localStorage?.getItem(CACHE_KEY);
+    if (value === null || value === undefined) {
+      return undefined;
+    }
+    return { declaredOrigin: value === '' ? undefined : value };
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Caches `declaredOrigin` for the next page load; `undefined` caches that the
+ * page declares none.
+ * @param declaredOrigin - What the file declares.
+ */
+const writeCache = (declaredOrigin: string | undefined): void => {
+  try {
+    globalThis.localStorage?.setItem(CACHE_KEY, declaredOrigin ?? '');
+  } catch {
+    // Without storage every page load reads the file, as on a first visit.
+  }
+};
+
+/**
+ * Reads the file this page's origin serves at {@link DERIVATION_ORIGIN_PATH}.
+ * A missing file or a body that isn't one origin declares nothing; a page with
+ * no origin, a failed request or one that takes longer than
+ * {@link READ_TIMEOUT_MILLIS} is unreadable.
+ */
+const readFile = async (): Promise<FileRead> => {
   const origin = globalThis.location?.origin;
   if (origin === undefined) {
-    return undefined;
+    return { readable: false };
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), READ_TIMEOUT_MILLIS);
@@ -79,15 +135,57 @@ const fetchDeclaredDerivationOrigin = async (): Promise<string | undefined> => {
       signal: controller.signal,
     });
     if (!response.ok) {
-      return undefined;
+      await response.body?.cancel();
+      return { readable: true, declaredOrigin: undefined };
     }
-    const text = await response.text();
-    return text.length > MAX_FILE_BYTES ? undefined : parseDerivationOriginFile(text);
+    const text = await readCappedText(response);
+    return {
+      readable: true,
+      declaredOrigin: text === undefined ? undefined : parseDerivationOriginFile(text),
+    };
   } catch {
-    return undefined;
+    return { readable: false };
   } finally {
     clearTimeout(timeout);
   }
+};
+
+/**
+ * The body of `response` as text, or `undefined` once it passes
+ * {@link MAX_FILE_BYTES}, which stops the download there.
+ * @param response - The response whose body to read.
+ */
+const readCappedText = async (response: Response): Promise<string | undefined> => {
+  const declaredLength = Number(response.headers.get('content-length') ?? '0');
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    return '';
+  }
+  if (declaredLength > MAX_FILE_BYTES) {
+    await reader.cancel();
+    return undefined;
+  }
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    length += value.byteLength;
+    if (length > MAX_FILE_BYTES) {
+      await reader.cancel();
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 };
 
 /**

@@ -1,8 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  parseDerivationOriginFile,
-  readDeclaredDerivationOrigin,
-} from '../../src/client/derivation-origin.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseDerivationOriginFile } from '../../src/client/derivation-origin.ts';
 
 describe('parseDerivationOriginFile', () => {
   it.each([
@@ -30,9 +27,83 @@ describe('parseDerivationOriginFile', () => {
 });
 
 describe('readDeclaredDerivationOrigin', () => {
+  const CACHE_KEY = 'icp-sdk-auth:declared-derivation-origin';
+
+  /** A fresh copy of the module, so each test starts without a read on the page. */
+  const freshRead = async () => {
+    vi.resetModules();
+    const { readDeclaredDerivationOrigin } = await import('../../src/client/derivation-origin.ts');
+    return readDeclaredDerivationOrigin;
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('waits for the file on a first visit and caches what it declares', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('https://declared.example.com\n')));
+    const read = await freshRead();
+
+    const declaredOrigin = read();
+
+    expect(declaredOrigin).toBeInstanceOf(Promise);
+    await expect(declaredOrigin).resolves.toBe('https://declared.example.com');
+    expect(localStorage.getItem(CACHE_KEY)).toBe('https://declared.example.com');
+  });
+
+  it('uses a cached declaration at once and refreshes the cache for the next page load', async () => {
+    localStorage.setItem(CACHE_KEY, 'https://cached.example.com');
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('https://declared.example.com\n')));
+    const read = await freshRead();
+
+    expect(read()).toBe('https://cached.example.com');
+    await vi.waitFor(() =>
+      expect(localStorage.getItem(CACHE_KEY)).toBe('https://declared.example.com'),
+    );
+    expect(read()).toBe('https://cached.example.com');
+  });
+
+  it('caches that a missing file declares nothing', async () => {
+    localStorage.setItem(CACHE_KEY, 'https://cached.example.com');
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 404 })));
+    const read = await freshRead();
+
+    read();
+
+    await vi.waitFor(() => expect(localStorage.getItem(CACHE_KEY)).toBe(''));
+  });
+
+  it('keeps the cache when the file cannot be read', async () => {
+    localStorage.setItem(CACHE_KEY, 'https://cached.example.com');
+    const fetchFile = vi.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+    vi.stubGlobal('fetch', fetchFile);
+    const read = await freshRead();
+
+    expect(read()).toBe('https://cached.example.com');
+    await vi.waitFor(() => expect(fetchFile).toHaveBeenCalled());
+    await Promise.resolve();
+
+    expect(localStorage.getItem(CACHE_KEY)).toBe('https://cached.example.com');
+  });
+
+  it('stops reading a body past 512 bytes and declares nothing', async () => {
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        pulls++;
+        controller.enqueue(new Uint8Array(400));
+      },
+    });
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(body)));
+    const read = await freshRead();
+
+    await expect(read()).resolves.toBeUndefined();
+    expect(pulls).toBeLessThan(10);
   });
 
   it('gives up on a read after 3 seconds and declares nothing', async () => {
@@ -44,8 +115,9 @@ describe('readDeclaredDerivationOrigin', () => {
         signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
       });
     });
+    const read = await freshRead();
 
-    const declaredOrigin = readDeclaredDerivationOrigin();
+    const declaredOrigin = read();
     await vi.advanceTimersByTimeAsync(2_999);
     expect(signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -55,8 +127,11 @@ describe('readDeclaredDerivationOrigin', () => {
   });
 
   it('returns the value of a finished read directly instead of a promise', async () => {
-    await readDeclaredDerivationOrigin();
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 404 })));
+    const read = await freshRead();
 
-    expect(readDeclaredDerivationOrigin()).not.toBeInstanceOf(Promise);
+    await read();
+
+    expect(read()).not.toBeInstanceOf(Promise);
   });
 });
