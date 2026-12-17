@@ -18,13 +18,54 @@ const READ_TIMEOUT_MILLIS = 3_000;
  */
 const MAX_FILE_BYTES = 512;
 
+/** A read of the declared derivation origin, and its value once it has resolved. */
+interface DeclaredDerivationOriginRead {
+  promise: Promise<string | undefined>;
+  settled: boolean;
+  declaredOrigin?: string;
+}
+
 /**
- * Reads the derivation origin this page's origin declares at
- * {@link DERIVATION_ORIGIN_PATH}. Resolves `undefined` when it declares none: a
- * missing file, a body that isn't one origin, a page with no origin, or a read
- * that fails or takes longer than {@link READ_TIMEOUT_MILLIS}.
+ * The read of the declared derivation origin on this page load, shared by every
+ * client on the page: the page's origin, and so the file, is the same for all of
+ * them. `settled` turns true once the read has resolved, so later callers get
+ * `declaredOrigin` directly instead of a promise.
  */
-export const readDeclaredDerivationOrigin = async (): Promise<string | undefined> => {
+let declaredDerivationOriginRead: DeclaredDerivationOriginRead | undefined;
+
+/**
+ * The derivation origin this page's origin declares at
+ * {@link DERIVATION_ORIGIN_PATH}, read once per page load and shared by every
+ * caller: the value itself once the read has resolved, a promise of it before.
+ * Resolves `undefined` when the page declares none: a missing file, a body that
+ * isn't one origin, a page with no origin, or a read that fails or takes longer
+ * than {@link READ_TIMEOUT_MILLIS}.
+ */
+export const readDeclaredDerivationOrigin = ():
+  | string
+  | undefined
+  | Promise<string | undefined> => {
+  if (declaredDerivationOriginRead === undefined) {
+    const read: DeclaredDerivationOriginRead = {
+      promise: fetchDeclaredDerivationOrigin(),
+      settled: false,
+    };
+    void read.promise.then((declaredOrigin) => {
+      read.declaredOrigin = declaredOrigin;
+      read.settled = true;
+    });
+    declaredDerivationOriginRead = read;
+  }
+  return declaredDerivationOriginRead.settled
+    ? declaredDerivationOriginRead.declaredOrigin
+    : declaredDerivationOriginRead.promise;
+};
+
+/**
+ * Fetches the derivation origin this page's origin declares at
+ * {@link DERIVATION_ORIGIN_PATH}, or `undefined` when it declares none.
+ */
+const fetchDeclaredDerivationOrigin = async (): Promise<string | undefined> => {
   const origin = globalThis.location?.origin;
   if (origin === undefined) {
     return undefined;

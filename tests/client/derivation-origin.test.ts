@@ -53,4 +53,10 @@ describe('readDeclaredDerivationOrigin', () => {
 
     await expect(declaredOrigin).resolves.toBeUndefined();
   });
+
+  it('returns the value of a finished read directly instead of a promise', async () => {
+    await readDeclaredDerivationOrigin();
+
+    expect(readDeclaredDerivationOrigin()).not.toBeInstanceOf(Promise);
+  });
 });

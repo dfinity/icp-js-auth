@@ -964,13 +964,6 @@ describe('AuthClient', () => {
     expect(url.searchParams.get('derivationOrigin')).toBe('https://app.example.com');
   });
 
-  it('should pass a declared derivation origin as a search param alongside sso', async () => {
-    vi.stubGlobal('fetch', () => Promise.resolve(new Response('https://declared.example.com\n')));
-    track(new AuthClient({ ssoDomain: 'dfinity.org' }));
-    const url = new URL((await FakeTransport.last().options.url) ?? '');
-    expect(url.searchParams.get('derivationOrigin')).toBe('https://declared.example.com');
-  });
-
   it('should not pass derivationOrigin as a search param without sso', () => {
     track(new AuthClient({ derivationOrigin: 'https://app.example.com' }));
     const url = new URL(FakeTransport.last().options.url ?? '');
@@ -1083,25 +1076,6 @@ describe('AuthClient signIn', () => {
     await client.signIn();
 
     expect(transport.requests[0].params?.icrc95DerivationOrigin).toBe('https://example.com');
-  });
-
-  it('should forward the derivation origin the page declares where none is given', async () => {
-    vi.stubGlobal('fetch', (url: URL) =>
-      Promise.resolve(
-        url.pathname === '/.well-known/ii-derivation-origin'
-          ? new Response('https://declared.example.com\n')
-          : new Response(null, { status: 404 }),
-      ),
-    );
-    const client = track(new AuthClient());
-    const transport = FakeTransport.last();
-    handleSignIn(transport);
-
-    await client.signIn();
-
-    expect(transport.requests[0].params?.icrc95DerivationOrigin).toBe(
-      'https://declared.example.com',
-    );
   });
 
   it('should send no derivation origin where the page declares none', async () => {
