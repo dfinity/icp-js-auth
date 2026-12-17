@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@icp-sdk/signer':
-        specifier: file:vendor/icp-sdk-signer-pr75.tgz
-        version: file:vendor/icp-sdk-signer-pr75.tgz(@icp-sdk/core@6.1.1)
+        specifier: ^7.0.0
+        version: 7.0.0(@icp-sdk/core@6.1.1)
       idb:
         specifier: ^8.0.4
         version: 8.0.4
@@ -349,9 +349,8 @@ packages:
   '@icp-sdk/core@6.1.1':
     resolution: {integrity: sha512-bMRKAJg0zwJyd53feg8D6Qd+ikoxrxzsVrvzmyjxgSwn7znKxBVyCN8GR/NEQ+dYaE+yWuXV0O3C8AiHL2JUqg==}
 
-  '@icp-sdk/signer@file:vendor/icp-sdk-signer-pr75.tgz':
-    resolution: {integrity: sha512-yXSDN5pMrppvBvmngayaX0Lw0WWzdji3WnB+bvFp+S4zsoIH8EVXlNV7PSEWVSPJCc1WgVqY9sdFUsfwxOkYJA==, tarball: file:vendor/icp-sdk-signer-pr75.tgz}
-    version: 6.1.1
+  '@icp-sdk/signer@7.0.0':
+    resolution: {integrity: sha512-X9qpnofKjgV/1YiZYByYg4JJvOv2cTiuWgDbCHp3h/7308qQGJPNjNNap/3JsIqf6h1ECTTh4BiqEloepFAQEg==}
     peerDependencies:
       '@icp-sdk/core': ^6.1.0
 
@@ -1188,7 +1187,7 @@ snapshots:
       '@scure/bip39': 2.4.0
       asn1js: 3.0.10
 
-  '@icp-sdk/signer@file:vendor/icp-sdk-signer-pr75.tgz(@icp-sdk/core@6.1.1)':
+  '@icp-sdk/signer@7.0.0(@icp-sdk/core@6.1.1)':
     dependencies:
       '@icp-sdk/core': 6.1.1
 
