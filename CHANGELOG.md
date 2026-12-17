@@ -1,3 +1,15 @@
+## Unreleased
+
+### BREAKING CHANGE
+
+- the `@icp-sdk/core` peer range is now `^6.1.0`, as the
+`@icp-sdk/signer` this depends on requires. Apps on core 6.0.x need to
+upgrade core to 6.1.
+
+### Feat
+
+- read the derivation origin the page declares at /.well-known/ii-derivation-origin (#232)
+
 ## 11.3.0 (2026-12-03)
 
 ### Feat
