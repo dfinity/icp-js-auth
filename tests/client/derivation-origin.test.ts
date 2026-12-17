@@ -95,6 +95,29 @@ describe('readDeclaredDerivationOrigin', () => {
     expect(localStorage.getItem(CACHE_KEY)).toBe('https://cached.example.com');
   });
 
+  it('warns on a short body that is not an origin, and declares nothing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('https://EXAMPLE.com\n')));
+    const read = await freshRead();
+
+    await expect(read()).resolves.toBeUndefined();
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"https://EXAMPLE.com"'));
+    expect(localStorage.getItem(CACHE_KEY)).toBe('');
+    warn.mockRestore();
+  });
+
+  it('declares nothing without a warning when an html page is served', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('<!doctype html><html></html>')));
+    const read = await freshRead();
+
+    await expect(read()).resolves.toBeUndefined();
+
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('stops reading a body past 512 bytes and declares nothing', async () => {
     let pulls = 0;
     const body = new ReadableStream<Uint8Array>({

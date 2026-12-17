@@ -24,8 +24,25 @@ const MAX_FILE_BYTES = 512;
  */
 const CACHE_KEY = 'icp-sdk-auth:declared-derivation-origin';
 
-/** The outcome of reading the file: what it declares, or that it could not be read. */
-type FileRead = { readable: true; declaredOrigin: string | undefined } | { readable: false };
+/**
+ * Why reading the file gave no origin. `missing`, `too-large` and
+ * `not-an-origin` mean the page declares none; the rest mean the file could not
+ * be read.
+ */
+type ReadFailure =
+  | { reason: 'missing' }
+  | { reason: 'too-large' }
+  | { reason: 'not-an-origin'; body: string }
+  | { reason: 'http-error'; status: number }
+  | { reason: 'unreachable'; cause: unknown };
+
+/** Reading {@link DERIVATION_ORIGIN_PATH} gave no origin, for {@link ReadFailure}'s reason. */
+class DerivationOriginReadError extends Error {
+  constructor(readonly failure: ReadFailure) {
+    super(`Reading ${DERIVATION_ORIGIN_PATH} gave no origin: ${failure.reason}`);
+    this.name = 'DerivationOriginReadError';
+  }
+}
 
 /** The declared derivation origin on this page load, and how it was obtained. */
 interface DeclaredDerivationOriginRead {
@@ -59,21 +76,14 @@ export const readDeclaredDerivationOrigin = ():
   | undefined
   | Promise<string | undefined> => {
   if (declaredDerivationOriginRead === undefined) {
-    const fileRead = readFile().then((result) => {
-      if (result.readable) {
-        writeCache(result.declaredOrigin);
-      }
-      return result;
-    });
+    const fileRead = readFile().then((declaredOrigin) => {
+      writeCache(declaredOrigin);
+      return declaredOrigin;
+    }, handleReadFailure);
     const cached = readCache();
     const read: DeclaredDerivationOriginRead =
       cached === undefined
-        ? {
-            promise: fileRead.then((result) =>
-              result.readable ? result.declaredOrigin : undefined,
-            ),
-            settled: false,
-          }
+        ? { promise: fileRead, settled: false }
         : { promise: Promise.resolve(cached.declaredOrigin), settled: true, ...cached };
     void read.promise.then((declaredOrigin) => {
       read.declaredOrigin = declaredOrigin;
@@ -84,6 +94,40 @@ export const readDeclaredDerivationOrigin = ():
   return declaredDerivationOriginRead.settled
     ? declaredDerivationOriginRead.declaredOrigin
     : declaredDerivationOriginRead.promise;
+};
+
+/**
+ * Falls back to declaring no origin when reading the file fails, which is what a
+ * page without the file gets. A page that declares none (missing file, an SPA's
+ * `index.html`, a body that isn't one origin) has that cached; an unreadable
+ * file leaves the cache as it was. A short body that isn't an origin is most
+ * likely a mistyped declaration, so it is reported on the console.
+ * @param error - What {@link readFile} threw.
+ */
+const handleReadFailure = (error: unknown): undefined => {
+  const failure: ReadFailure =
+    error instanceof DerivationOriginReadError
+      ? error.failure
+      : { reason: 'unreachable', cause: error };
+  switch (failure.reason) {
+    case 'missing':
+    case 'too-large':
+      writeCache(undefined);
+      break;
+    case 'not-an-origin':
+      writeCache(undefined);
+      if (!failure.body.trimStart().startsWith('<')) {
+        console.warn(
+          `@icp-sdk/auth: ignoring ${DERIVATION_ORIGIN_PATH}: it must hold exactly one origin, ` +
+            `as the browser serializes it (new URL(value).origin === value), but holds ${JSON.stringify(failure.body.trim())}.`,
+        );
+      }
+      break;
+    case 'http-error':
+    case 'unreachable':
+      break;
+  }
+  return undefined;
 };
 
 /**
@@ -116,48 +160,60 @@ const writeCache = (declaredOrigin: string | undefined): void => {
 };
 
 /**
- * Reads the file this page's origin serves at {@link DERIVATION_ORIGIN_PATH}.
- * A missing file (404 or 410) or a body that isn't one origin declares nothing;
- * a page with no origin, any other failed request or one that takes longer than
- * {@link READ_TIMEOUT_MILLIS} is unreadable.
+ * The origin declared by the file this page's origin serves at
+ * {@link DERIVATION_ORIGIN_PATH}.
+ * @throws {DerivationOriginReadError} With the reason there is none: a missing
+ * file (404 or 410), a body over {@link MAX_FILE_BYTES} or one that isn't an
+ * origin, any other failed status, or a request that fails or takes longer than
+ * {@link READ_TIMEOUT_MILLIS} (as does a page with no origin).
  */
-const readFile = async (): Promise<FileRead> => {
+const readFile = async (): Promise<string> => {
   const origin = globalThis.location?.origin;
   if (origin === undefined) {
-    return { readable: false };
+    throw new DerivationOriginReadError({ reason: 'unreachable', cause: 'no page origin' });
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), READ_TIMEOUT_MILLIS);
   try {
-    const response = await fetch(new URL(DERIVATION_ORIGIN_PATH, origin), {
-      credentials: 'omit',
-      redirect: 'error',
-      signal: controller.signal,
-    });
+    let response: Response;
+    try {
+      response = await fetch(new URL(DERIVATION_ORIGIN_PATH, origin), {
+        credentials: 'omit',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      throw new DerivationOriginReadError({ reason: 'unreachable', cause });
+    }
     if (!response.ok) {
       await response.body?.cancel();
-      return response.status === 404 || response.status === 410
-        ? { readable: true, declaredOrigin: undefined }
-        : { readable: false };
+      const { status } = response;
+      throw new DerivationOriginReadError(
+        status === 404 || status === 410 ? { reason: 'missing' } : { reason: 'http-error', status },
+      );
     }
-    const text = await readCappedText(response);
-    return {
-      readable: true,
-      declaredOrigin: text === undefined ? undefined : parseDerivationOriginFile(text),
-    };
-  } catch {
-    return { readable: false };
+    const body = await readCappedText(response);
+    const declaredOrigin = parseDerivationOriginFile(body);
+    if (declaredOrigin === undefined) {
+      throw new DerivationOriginReadError({ reason: 'not-an-origin', body });
+    }
+    return declaredOrigin;
+  } catch (error) {
+    throw error instanceof DerivationOriginReadError
+      ? error
+      : new DerivationOriginReadError({ reason: 'unreachable', cause: error });
   } finally {
     clearTimeout(timeout);
   }
 };
 
 /**
- * The body of `response` as text, or `undefined` once it passes
- * {@link MAX_FILE_BYTES}, which stops the download there.
+ * The body of `response` as text.
  * @param response - The response whose body to read.
+ * @throws {DerivationOriginReadError} `too-large` once the body passes
+ * {@link MAX_FILE_BYTES}, which stops the download there.
  */
-const readCappedText = async (response: Response): Promise<string | undefined> => {
+const readCappedText = async (response: Response): Promise<string> => {
   const declaredLength = Number(response.headers.get('content-length') ?? '0');
   const reader = response.body?.getReader();
   if (reader === undefined) {
@@ -165,7 +221,7 @@ const readCappedText = async (response: Response): Promise<string | undefined> =
   }
   if (declaredLength > MAX_FILE_BYTES) {
     await reader.cancel();
-    return undefined;
+    throw new DerivationOriginReadError({ reason: 'too-large' });
   }
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -177,7 +233,7 @@ const readCappedText = async (response: Response): Promise<string | undefined> =
     length += value.byteLength;
     if (length > MAX_FILE_BYTES) {
       await reader.cancel();
-      return undefined;
+      throw new DerivationOriginReadError({ reason: 'too-large' });
     }
     chunks.push(value);
   }
