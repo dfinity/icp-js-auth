@@ -1089,19 +1089,6 @@ describe('AuthClient signIn', () => {
     expect(transport.requests[0].params).not.toHaveProperty('icrc95DerivationOrigin');
   });
 
-  it('should prefer a given derivation origin and not read the declared one', async () => {
-    const fetchFile = vi.fn(() => Promise.resolve(new Response('https://declared.example.com')));
-    vi.stubGlobal('fetch', fetchFile);
-    const client = track(new AuthClient({ derivationOrigin: 'https://example.com' }));
-    const transport = FakeTransport.last();
-    handleSignIn(transport);
-
-    await client.signIn();
-
-    expect(transport.requests[0].params?.icrc95DerivationOrigin).toBe('https://example.com');
-    expect(fetchFile).not.toHaveBeenCalled();
-  });
-
   it('should say so where it signs in as an installed web app of Safari', async () => {
     Object.defineProperty(navigator, 'standalone', { configurable: true, value: true });
     try {

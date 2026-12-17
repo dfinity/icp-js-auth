@@ -29,6 +29,7 @@ describe('AuthClient with a declared derivation origin', () => {
   };
 
   beforeAll(() => {
+    localStorage.clear();
     vi.stubGlobal('fetch', fetchFile);
   });
 
@@ -36,12 +37,52 @@ describe('AuthClient with a declared derivation origin', () => {
     for (const client of clients.splice(0)) client.dispose();
   });
 
-  it('should read the file once for every client on the page', async () => {
+  // Runs first: once any client has started the shared read, it no longer
+  // shows whether a client with a given origin starts one.
+  it('should not read the file for a client given a derivation origin', async () => {
+    const client = open({ derivationOrigin: 'https://example.com' });
+    const transport = FakeTransport.last();
+
+    void client.signIn().catch(() => undefined);
+
+    await vi.waitFor(() =>
+      expect(transport.requests[0]?.params?.icrc95DerivationOrigin).toBe('https://example.com'),
+    );
+    expect(fetchFile).not.toHaveBeenCalled();
+  });
+
+  // Runs before any read has finished, so the sign-in meets a pending one.
+  it('should hold a sign-in until the declared origin is read, then send it', async () => {
+    let finishRead!: () => void;
+    fetchFile.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishRead = () => resolve(new Response('https://declared.example.com\n'));
+        }),
+    );
+    const client = open();
+    const transport = FakeTransport.last();
+
+    void client.signIn().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(transport.requests).toHaveLength(0);
+
+    finishRead();
+
+    await vi.waitFor(() =>
+      expect(transport.requests[0]?.params?.icrc95DerivationOrigin).toBe(
+        'https://declared.example.com',
+      ),
+    );
+  });
+
+  // Runs after a client has read the file: later clients on the page share it.
+  it('should not read the file again for later clients on the page', async () => {
     open();
     open({ ssoDomain: 'dfinity.org' });
     await FakeTransport.last().options.url;
 
-    expect(fetchFile).toHaveBeenCalledOnce();
+    expect(fetchFile).not.toHaveBeenCalled();
   });
 
   it('should send the derivation origin the page declares where none is given', async () => {
