@@ -63,7 +63,7 @@
     "@icp-sdk/core": "^6.1.0"
   },
   "dependencies": {
-    "@icp-sdk/signer": "file:vendor/icp-sdk-signer-6.1.1-pr75.tgz",
+    "@icp-sdk/signer": "file:vendor/icp-sdk-signer-pr75.tgz",
     "idb": "^8.0.4"
   }
 }
