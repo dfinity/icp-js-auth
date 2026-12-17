@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { parseDerivationOriginFile } from '../../src/client/derivation-origin.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  parseDerivationOriginFile,
+  readDeclaredDerivationOrigin,
+} from '../../src/client/derivation-origin.ts';
 
 describe('parseDerivationOriginFile', () => {
   it.each([
@@ -23,5 +26,31 @@ describe('parseDerivationOriginFile', () => {
     ['<!doctype html><html></html>'],
   ])('declares nothing in %j', (text) => {
     expect(parseDerivationOriginFile(text)).toBeUndefined();
+  });
+});
+
+describe('readDeclaredDerivationOrigin', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('gives up on a read after 3 seconds and declares nothing', async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', (_url: URL, init: RequestInit) => {
+      signal = init.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    });
+
+    const declaredOrigin = readDeclaredDerivationOrigin();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal?.aborted).toBe(true);
+
+    await expect(declaredOrigin).resolves.toBeUndefined();
   });
 });
