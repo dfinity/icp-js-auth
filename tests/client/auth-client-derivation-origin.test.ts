@@ -78,11 +78,13 @@ describe('AuthClient with a declared derivation origin', () => {
 
   // Runs after a client has read the file: later clients on the page share it.
   it('should not read the file again for later clients on the page', async () => {
+    const readsBefore = fetchFile.mock.calls.length;
+
     open();
     open({ ssoDomain: 'dfinity.org' });
     await FakeTransport.last().options.url;
 
-    expect(fetchFile).not.toHaveBeenCalled();
+    expect(fetchFile).toHaveBeenCalledTimes(readsBefore);
   });
 
   it('should send the derivation origin the page declares where none is given', async () => {
