@@ -117,8 +117,8 @@ const writeCache = (declaredOrigin: string | undefined): void => {
 
 /**
  * Reads the file this page's origin serves at {@link DERIVATION_ORIGIN_PATH}.
- * A missing file or a body that isn't one origin declares nothing; a page with
- * no origin, a failed request or one that takes longer than
+ * A missing file (404 or 410) or a body that isn't one origin declares nothing;
+ * a page with no origin, any other failed request or one that takes longer than
  * {@link READ_TIMEOUT_MILLIS} is unreadable.
  */
 const readFile = async (): Promise<FileRead> => {
@@ -136,7 +136,9 @@ const readFile = async (): Promise<FileRead> => {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      return { readable: true, declaredOrigin: undefined };
+      return response.status === 404 || response.status === 410
+        ? { readable: true, declaredOrigin: undefined }
+        : { readable: false };
     }
     const text = await readCappedText(response);
     return {

@@ -78,9 +78,13 @@ describe('readDeclaredDerivationOrigin', () => {
     await vi.waitFor(() => expect(localStorage.getItem(CACHE_KEY)).toBe(''));
   });
 
-  it('keeps the cache when the file cannot be read', async () => {
+  it.each([
+    ['a failed request', () => Promise.reject(new TypeError('Failed to fetch'))],
+    ['a 503', () => Promise.resolve(new Response(null, { status: 503 }))],
+    ['a 429', () => Promise.resolve(new Response(null, { status: 429 }))],
+  ])('keeps the cache after %s', async (_, respond) => {
     localStorage.setItem(CACHE_KEY, 'https://cached.example.com');
-    const fetchFile = vi.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+    const fetchFile = vi.fn(respond);
     vi.stubGlobal('fetch', fetchFile);
     const read = await freshRead();
 
