@@ -12,6 +12,7 @@ export {
   SharedMemoryCredentialStorage,
 } from './credentials/shared-memory-credential-storage.js';
 export { DB_VERSION, type DBCreateOptions, IdbKeyVal } from './db.js';
+export { DerivationOriginNotDeclaredError } from './derivation-origin.js';
 export { watchActivity, watchForeground } from './foreground-refresh.js';
 export {
   NotificationConsent,
