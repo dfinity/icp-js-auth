@@ -246,9 +246,10 @@ export interface AuthClientBaseOptions {
    * Sent as text in a `hint` query param on the authorize URL. Internet Identity
    * uses it to pick which session a {@link prompt} `'none'` request resolves to
    * when the user has more than one for this app, and, where it supports that,
-   * which identity it opens on otherwise. The user can still pick another one,
-   * so don't take an answer as coming from the account named here. Inspired by
-   * OpenID Connect's `login_hint`.
+   * which identity it opens on otherwise. When signing in, the user can still
+   * pick another one. Internet Identity may not know the account, so don't take
+   * an answer as coming from the one named here. Inspired by OpenID Connect's
+   * `login_hint`.
    *
    * When omitted, a signed-in client sends its current account whenever it opens
    * Internet Identity, except under {@link prompt} `'none'`.
