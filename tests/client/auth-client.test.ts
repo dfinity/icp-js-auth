@@ -929,12 +929,24 @@ describe('AuthClient', () => {
     expect(hint()).toBeNull();
 
     const first = (await client.signIn()).getPrincipal().toText();
-    expect(hint()).toBe(first);
+    await vi.waitFor(() => expect(hint()).toBe(first));
 
     minted.accountKey = Ed25519KeyIdentity.generate();
     const second = (await client.signIn()).getPrincipal().toText();
     expect(second).not.toBe(first);
-    expect(hint()).toBe(second);
+    await vi.waitFor(() => expect(hint()).toBe(second));
+  });
+
+  it('should not replace its signer once disposed', async () => {
+    const client = track(new AuthClient());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
+
+    await client.signIn();
+    client.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(FakeTransport.last()).toBe(transport);
   });
 
   it('should pass a normalized sso search param to the transport', async () => {

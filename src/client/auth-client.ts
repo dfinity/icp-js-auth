@@ -79,6 +79,13 @@ import type { SessionState, StateStorage } from './state/state-storage.js';
 const CHANNEL_LOCK = 'ic-auth-signer-channel';
 
 /**
+ * How long the signer window stays open after the last answer, so a request sent
+ * right after it needs no click of its own. The default of `@icp-sdk/signer`,
+ * passed to it because the signer is only replaced once this has passed.
+ */
+const SIGNER_WINDOW_CLOSES_AFTER_MILLIS = 200;
+
+/**
  * The lock over this origin's push subscription. Not namespaced: every client
  * and tab of the origin, and its service worker, share one registration.
  */
@@ -476,6 +483,10 @@ export class AuthClient {
   // interaction rather than two.
   #interactions = 0;
   #channelLock: HeldLock | undefined;
+  // Set when the account changed during a window interaction: the signer is
+  // replaced once its window has closed.
+  #signerOutdated = false;
+  #signerReplacement: ReturnType<typeof setTimeout> | undefined;
   // Set only for a client built with `ssoDomain`.
   readonly #sso: SsoStatusChecker | undefined;
 
@@ -598,11 +609,9 @@ export class AuthClient {
       this.#status = this.#readStatus();
 
       // A redirect flow in progress keeps its transport, which holds its replay.
-      if (
-        this.#accountHint() !== accountHint &&
-        (this.#interactions === 0 || this.#urlTransport === undefined)
-      ) {
-        this.#signer = this.#createSigner();
+      if (this.#accountHint() !== accountHint) {
+        if (this.#interactions === 0) this.#replaceSigner();
+        else this.#signerOutdated = this.#urlTransport === undefined;
       }
 
       // Only a change this client did not cause. A ceremony writes this record
@@ -669,7 +678,18 @@ export class AuthClient {
         ? this.memoize(() => options.derivationOrigin?.toString())
         : this.memoize(() => readDeclaredDerivationOrigin());
 
-    return new Signer({ transport, derivationOrigin });
+    return new Signer({
+      transport,
+      derivationOrigin,
+      closeTransportChannelAfter: SIGNER_WINDOW_CLOSES_AFTER_MILLIS,
+    });
+  }
+
+  #replaceSigner(): void {
+    clearTimeout(this.#signerReplacement);
+    this.#signerOutdated = false;
+    void this.#signer.closeChannel().catch(() => undefined);
+    this.#signer = this.#createSigner();
   }
 
   /** The `hint` option, or else the signed-in account, except under `prompt: 'none'`. */
@@ -907,6 +927,8 @@ export class AuthClient {
     if (this.#interactions > 0) {
       void this.#signer.closeChannel().catch(() => undefined);
     }
+    clearTimeout(this.#signerReplacement);
+    this.#signerOutdated = false;
     this.#channelLock?.release();
     this.#channelLock = undefined;
     this.#unwatchForeground?.();
@@ -959,6 +981,7 @@ export class AuthClient {
 
   #beginInteraction(): void {
     this.#interactions += 1;
+    clearTimeout(this.#signerReplacement);
   }
 
   /**
@@ -993,6 +1016,12 @@ export class AuthClient {
     if (this.#interactions === 0) {
       this.#channelLock?.release();
       this.#channelLock = undefined;
+      if (this.#signerOutdated) {
+        this.#signerReplacement = setTimeout(
+          () => this.#replaceSigner(),
+          SIGNER_WINDOW_CLOSES_AFTER_MILLIS,
+        );
+      }
     }
   }
 

@@ -6,6 +6,7 @@ import { AuthClient, type AuthClientCreateOptions } from '../../src/client/auth-
 import { MemoryCredentialStorage } from '../../src/client/credentials/memory-credential-storage.ts';
 import { slotsFor } from '../../src/client/slots.ts';
 import { MemoryStateStorage } from '../../src/client/state/memory-state-storage.ts';
+import { answer, type Request } from './signer-answer.ts';
 
 // Against the real `PostMessageTransport`, because what matters here is the URL
 // the window ends up at.
@@ -60,6 +61,52 @@ function stubWindowOpen() {
     },
   };
 }
+
+/** Opens windows that connect, and answer a request when the test says so. */
+function stubSignerWindows() {
+  const popups: { closed: boolean; close: () => void }[] = [];
+  const hints: (string | null)[] = [];
+  const requests: { method: string; answer: () => Promise<void> }[] = [];
+  vi.stubGlobal('open', (url: string) => {
+    const respond = (data: unknown) => {
+      const event = new MessageEvent('message', { data, origin: 'https://id.ai' });
+      Object.defineProperty(event, 'source', { value: popup });
+      window.dispatchEvent(event);
+    };
+    const popup = {
+      closed: false,
+      close: () => {
+        popup.closed = true;
+      },
+      focus: () => {},
+      postMessage: (request: Request) => {
+        const { id, method } = request;
+        if (method === 'icrc29_status') {
+          queueMicrotask(() => respond({ jsonrpc: '2.0', id, result: 'ready' }));
+          return;
+        }
+        requests.push({ method, answer: async () => respond(await answer(request)) });
+      },
+    };
+    popups.push(popup);
+    hints.push(new URL(url).searchParams.get('hint'));
+    return popup;
+  });
+  return {
+    popups,
+    hints,
+    /** Waits for the request at `index`, counted over all windows. */
+    request: (index: number) =>
+      vi.waitFor(() => {
+        const request = requests.at(index);
+        if (request === undefined) throw new Error(`No request ${index}`);
+        return request;
+      }),
+  };
+}
+
+/** Longer than a signer window stays open after the last answer. */
+const windowCloses = () => new Promise((resolve) => setTimeout(resolve, 300));
 
 /** Runs `handler` in a click, outside which the transport opens no window. */
 function click(handler: () => Promise<unknown>[]): void {
@@ -229,5 +276,154 @@ describe('AuthClient account hint', () => {
     click(() => [consent(client)]);
 
     expect((await browser.url()).searchParams.has('hint')).toBe(false);
+  });
+
+  describe('where the account changes during a request', () => {
+    /** Signed in, with a request running in a window and another account since. */
+    async function changedAccount() {
+      const windows = stubSignerWindows();
+      const { client, stateStorage, principal } = await signedIn();
+      const next = principalOf(Ed25519KeyIdentity.generate());
+      const become = (to: Principal) =>
+        stateStorage.set(SLOTS.state, { principal: to, expiration: inAnHour() });
+
+      let running: Promise<unknown> = Promise.resolve();
+      click(() => {
+        running = attributes(client);
+        return [running];
+      });
+      const { answer } = await windows.request(0);
+      become(next);
+      return { ...windows, client, principal, next, become, running, answer };
+    }
+
+    it('should ask after a sign-in from the same click, and name the new account later', async () => {
+      const { popups, hints, request } = stubSignerWindows();
+      const client = new AuthClient({
+        credentialStorage: new MemoryCredentialStorage(),
+        stateStorage: new MemoryStateStorage(),
+      });
+      clients.push(client);
+      await client.ready();
+
+      let asked: Promise<unknown> = Promise.resolve();
+      click(() => {
+        asked = client.signIn().then(() => attributes(client));
+        return [asked];
+      });
+      await (await request(0)).answer();
+      await (await request(1)).answer();
+      await asked;
+      expect(popups).toHaveLength(1);
+
+      await windowCloses();
+      click(() => [attributes(client)]);
+      expect(hints).toEqual([null, client.getPrincipal()?.toText()]);
+    });
+
+    it('should replace the signer only after a request that starts before its window closes', async () => {
+      const { client, popups, hints, request, running, answer, principal, next } =
+        await changedAccount();
+      await answer();
+      await running;
+
+      const second = attributes(client);
+      const { answer: answerSecond } = await request(1);
+      await windowCloses();
+      const third = attributes(client);
+      const { answer: answerThird } = await request(2);
+      await answerSecond();
+      await answerThird();
+      await Promise.all([second, third]);
+      expect(popups).toHaveLength(1);
+
+      await windowCloses();
+      click(() => [attributes(client)]);
+      expect(hints).toEqual([principal.toText(), next.toText()]);
+    });
+
+    it('should name the original account after a change back before the window closes', async () => {
+      const { client, hints, running, answer, principal, become } = await changedAccount();
+      await answer();
+      await running;
+
+      become(principal);
+      click(() => [attributes(client)]);
+      expect(hints).toEqual([principal.toText(), principal.toText()]);
+    });
+
+    it('should send no hint after a sign-out before the window closes', async () => {
+      const { client, hints, running, answer, principal } = await changedAccount();
+      await answer();
+      await running;
+
+      await client.signOut();
+      await windowCloses();
+      click(() => [attributes(client)]);
+      expect(hints).toEqual([principal.toText(), null]);
+    });
+
+    it('should close the window of a request that fails in the app, and name the new account next', async () => {
+      const { popups, hints } = stubSignerWindows();
+      const { client, stateStorage, principal } = await signedIn();
+      const next = principalOf(Ed25519KeyIdentity.generate());
+
+      let rejectNonce: (error: Error) => void = () => {};
+      let failing: Promise<unknown> = Promise.resolve();
+      click(() => {
+        failing = client.requestAttributes({
+          keys: ['email'],
+          nonce: () => new Promise((_resolve, reject) => (rejectNonce = reject)),
+        });
+        return [failing];
+      });
+      await vi.waitFor(() => expect(popups).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stateStorage.set(SLOTS.state, { principal: next, expiration: inAnHour() });
+
+      rejectNonce(new Error('nonce failed'));
+      await expect(failing).rejects.toThrow('nonce failed');
+      await windowCloses();
+      expect(popups.map(({ closed }) => closed)).toEqual([true]);
+
+      click(() => [attributes(client)]);
+      expect(popups).toHaveLength(2);
+      expect(hints).toEqual([principal.toText(), next.toText()]);
+    });
+
+    it('should close the window of the request on dispose', async () => {
+      const { client, popups, running } = await changedAccount();
+
+      client.dispose();
+
+      await expect(running).rejects.toThrow('Channel was closed');
+      expect(popups.map(({ closed }) => closed)).toEqual([true]);
+    });
+
+    it('should close the window of all requests when another client takes the channel', async () => {
+      let loseLock: () => void = () => {};
+      vi.stubGlobal('navigator', {
+        locks: {
+          request: (name: string) =>
+            new Promise((_resolve, reject) => {
+              if (name !== 'ic-auth-signer-channel') return;
+              loseLock = () => reject(new DOMException('stolen', 'AbortError'));
+            }),
+        },
+      });
+      const { client, popups, request, running } = await changedAccount();
+      let second: Promise<unknown> = Promise.resolve();
+      click(() => {
+        second = attributes(client);
+        return [second];
+      });
+      await request(1);
+
+      loseLock();
+
+      await expect(running).rejects.toThrow('Channel was closed');
+      await expect(second).rejects.toThrow('Channel was closed');
+      expect(popups.map(({ closed }) => closed)).toEqual([true]);
+    });
   });
 });
