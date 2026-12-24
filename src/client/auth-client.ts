@@ -246,19 +246,12 @@ export interface AuthClientBaseOptions {
    * Sent as text in a `hint` query param on the authorize URL. Internet Identity
    * uses it to pick which session a {@link prompt} `'none'` request resolves to
    * when the user has more than one for this app, and, where it supports that,
-   * which identity {@link AuthClient.requestNotificationConsent} and
-   * {@link AuthClient.requestAttributes} open on when asked without a sign-in.
-   * Inspired by OpenID Connect's `login_hint`.
+   * which identity it opens on otherwise. The user can still pick another one,
+   * so don't take an answer as coming from the account named here. Inspired by
+   * OpenID Connect's `login_hint`.
    *
-   * Rarely needed for those two: when it is omitted, a signed-in client sends
-   * its current account by itself whenever it opens Internet Identity for them
-   * alone. Opening it for a sign-in sends none, also when they are asked along
-   * with it, so the user can pick another identity, and neither does
-   * {@link prompt} `'none'`. A value set here is sent every time, sign-ins
-   * included.
-   *
-   * A preference and not proof: Internet Identity may answer for another
-   * account, so don't take an answer as coming from the account named here.
+   * When omitted, a signed-in client sends its current account whenever it opens
+   * Internet Identity, except under {@link prompt} `'none'`.
    */
   hint?: Principal;
 
@@ -681,31 +674,35 @@ export class AuthClient {
     this.#init();
   }
 
-  /** The window transport, which decides on the account hint for each window it opens. */
+  /** The window transport, which adds the account hint to each window it opens. */
   #windowTransport(url: string | Promise<string>): Transport {
     const { windowOpenerFeatures } = this.#options;
     const transport = new PostMessageTransport({ url, windowOpenerFeatures });
+    // Kept once resolved, so a later window opens at its URL directly.
+    let authorizeUrl = url;
+    if (typeof url !== 'string') {
+      void url.then((resolved) => {
+        authorizeUrl = resolved;
+      });
+    }
     return {
       establishChannel: () => {
         if (this.#accountHint() === undefined) return transport.establishChannel();
-        // The window opens within this call, and a `signIn` made right after it
-        // shares that window, so whether it is for a sign-in is only known once
-        // the caller's own code has run. A promised URL waits for that.
         return new PostMessageTransport({
-          url: Promise.resolve(url).then((authorizeUrl) => this.#withAccountHint(authorizeUrl)),
+          url:
+            typeof authorizeUrl === 'string'
+              ? this.#withAccountHint(authorizeUrl)
+              : authorizeUrl.then((resolved) => this.#withAccountHint(resolved)),
           windowOpenerFeatures,
         }).establishChannel();
       },
     };
   }
 
-  /**
-   * The signed-in account, where the identity provider is opened without a
-   * sign-in and the application named no account itself.
-   */
+  /** The signed-in account, unless the application set a hint or `prompt: 'none'`. */
   #accountHint(): string | undefined {
     const { hint, prompt } = this.#options;
-    if (hint !== undefined || prompt === 'none' || this.#signingIn !== null) return undefined;
+    if (hint !== undefined || prompt === 'none') return undefined;
     const status = this.#readStatus();
     return status.state === 'signed-in' ? status.principal.toText() : undefined;
   }

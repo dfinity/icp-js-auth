@@ -188,7 +188,7 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       };
     }
 
-    it('names the account of the sign-in before it in the flow, which itself sends none', async () => {
+    it('names the account signed in when each trip leaves', async () => {
       const signingIn = await leave('', signInThenAsk);
       expect(signingIn.methods).toEqual(['ii_session_delegation']);
       expect(signingIn.hint).toBeNull();
@@ -197,28 +197,10 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       expect(asking.methods).toEqual(['ii-icrc3-attributes']);
       expect(asking.principal).toBeDefined();
       expect(asking.hint).toBe(asking.principal);
-    });
 
-    it('sends none for a later sign-in, after a question that did or together with one', async () => {
-      const signingIn = await leave('', signInThenAsk);
-      await leave(signingIn.returnHash, signInThenAsk);
-
-      const askThenSignIn = async (client: AuthClient) => {
-        await attributes(client);
-        await client.signIn();
-      };
-      const asking = await leave('', askThenSignIn);
-      expect(asking.hint).toBe(asking.principal);
-      const signingInAgain = await leave(asking.returnHash, askThenSignIn);
+      const signingInAgain = await leave('', (client) => client.signIn());
       expect(signingInAgain.methods).toEqual(['ii_session_delegation']);
-      expect(signingInAgain.hint).toBeNull();
-
-      const together = await leave('', (client) =>
-        Promise.all([attributes(client), client.signIn()]),
-      );
-      expect(together.principal).toBeDefined();
-      expect(together.methods).toHaveLength(2);
-      expect(together.hint).toBeNull();
+      expect(signingInAgain.hint).toBe(asking.principal);
     });
   });
 });

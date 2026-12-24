@@ -8,7 +8,7 @@ import { slotsFor } from '../../src/client/slots.ts';
 import { MemoryStateStorage } from '../../src/client/state/memory-state-storage.ts';
 
 // Against the real `PostMessageTransport`, because what matters here is the URL
-// the window ends up at and that it opens within the click.
+// the window opens at within the click.
 
 const SLOTS = slotsFor();
 
@@ -51,12 +51,8 @@ function stubWindowOpen() {
   return {
     open,
     popup,
-    /** The URL the window is at once the caller's code has run. */
-    async url(): Promise<URL> {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      const url = popup.location.replace.mock.lastCall?.[0] ?? open.mock.lastCall?.[0];
-      return new URL(url as string);
-    },
+    /** The URL the window opened at, within the click. */
+    url: () => new URL(open.mock.lastCall?.[0] as string),
   };
 }
 
@@ -110,30 +106,30 @@ describe('AuthClient account hint', () => {
     return { client, stateStorage, principal };
   }
 
-  it.each([
-    ['requestNotificationConsent', consent],
-    ['requestAttributes', attributes],
-  ])('should open %s on the signed-in account, within the click', async (_name, ask) => {
+  it.each<[string, (client: AuthClient) => Promise<unknown>[]]>([
+    ['a notification consent', (client) => [consent(client)]],
+    ['an attribute request', (client) => [attributes(client)]],
+    ['a sign-in', (client) => [client.signIn()]],
+    ['a sign-in with a question after it', (client) => [client.signIn(), consent(client)]],
+    ['a sign-in with a question before it', (client) => [consent(client), client.signIn()]],
+  ])('should name the signed-in account for %s', async (_name, ask) => {
     const { client, principal } = await signedIn();
 
-    click(() => {
-      const asking = ask(client);
-      expect(browser.open).toHaveBeenCalledOnce();
-      return [asking];
-    });
+    click(() => ask(client));
 
-    const url = await browser.url();
-    expect(url.searchParams.get('hint')).toBe(principal.toText());
-    expect(url.origin + url.pathname).toBe('https://id.ai/authorize');
+    expect(browser.url().origin + browser.url().pathname).toBe('https://id.ai/authorize');
+    expect(browser.url().searchParams.get('hint')).toBe(principal.toText());
+    expect(browser.open).toHaveBeenCalledOnce();
   });
 
-  it('should open one window for two questions asked together', async () => {
-    const { client, principal } = await signedIn();
+  it('should name the signed-in account for an SSO client that read its derivation origin', async () => {
+    const { client, principal } = await signedIn({ ssoDomain: 'dfinity.org' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
-    click(() => [consent(client), attributes(client)]);
+    click(() => [client.signIn()]);
 
-    expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
-    expect(browser.open).toHaveBeenCalledOnce();
+    expect(browser.url().searchParams.get('sso')).toBe('dfinity.org');
+    expect(browser.url().searchParams.get('hint')).toBe(principal.toText());
   });
 
   it('should send the hint option instead where one is given', async () => {
@@ -142,7 +138,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect((await browser.url()).searchParams.get('hint')).toBe('2vxsx-fae');
+    expect(browser.url().searchParams.get('hint')).toBe('2vxsx-fae');
   });
 
   it('should send no hint where nobody is signed in', async () => {
@@ -152,7 +148,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect((await browser.url()).searchParams.has('hint')).toBe(false);
+    expect(browser.url().searchParams.has('hint')).toBe(false);
   });
 
   it('should add no hint of its own under prompt none', async () => {
@@ -160,20 +156,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect((await browser.url()).searchParams.has('hint')).toBe(false);
-  });
-
-  it.each<[string, (client: AuthClient) => Promise<unknown>[]]>([
-    ['alone', (client) => [client.signIn()]],
-    ['with a question after it', (client) => [client.signIn(), consent(client)]],
-    ['with a question before it', (client) => [consent(client), client.signIn()]],
-  ])('should send no hint for a sign-in %s', async (_name, ask) => {
-    const { client } = await signedIn();
-
-    click(() => ask(client));
-
-    expect((await browser.url()).searchParams.has('hint')).toBe(false);
-    expect(browser.open).toHaveBeenCalledOnce();
+    expect(browser.url().searchParams.has('hint')).toBe(false);
   });
 
   it('should follow the account signed in when the window opens', async () => {
@@ -187,7 +170,7 @@ describe('AuthClient account hint', () => {
     click(() => [consent(client)]);
 
     expect(next.toText()).not.toBe(principal.toText());
-    expect((await browser.url()).searchParams.get('hint')).toBe(next.toText());
+    expect(browser.url().searchParams.get('hint')).toBe(next.toText());
   });
 
   it('should send no hint after a sign-out', async () => {
@@ -196,6 +179,6 @@ describe('AuthClient account hint', () => {
     await client.signOut();
     click(() => [consent(client)]);
 
-    expect((await browser.url()).searchParams.has('hint')).toBe(false);
+    expect(browser.url().searchParams.has('hint')).toBe(false);
   });
 });
