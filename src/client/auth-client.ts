@@ -521,6 +521,9 @@ export class AuthClient {
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
+  // What the application memoized in redirect mode ahead of its requests, in
+  // call order, for the journal of a new transport.
+  #memoized: unknown[] = [];
   #options: AuthClientCreateOptions;
   #initPromise: Promise<void> | null = null;
   // Signer interactions this client has in flight. One lock covers all of them:
@@ -757,6 +760,7 @@ export class AuthClient {
     }
 
     this.#signer = new Signer({ transport, derivationOrigin });
+    this.#memoized = [];
   }
 
   /**
@@ -1037,10 +1041,16 @@ export class AuthClient {
 
   #beginInteraction(): void {
     // A new interaction after a required derivation origin was not declared
-    // reads the file again, on a transport and signer of its own.
+    // reads the file again, on a transport and signer of its own. The return
+    // load replays the application's memoized values ahead of this interaction,
+    // so they take the same slots in the new journal.
     if (this.#interactions === 0 && this.#derivationOriginFailed) {
       this.#derivationOriginFailed = false;
+      const memoized = [...this.#memoized];
       this.#connect();
+      for (const value of memoized) {
+        void Promise.resolve(this.memoize(() => value)).catch(() => undefined);
+      }
     }
     this.#interactions += 1;
   }
@@ -1958,7 +1968,9 @@ export class AuthClient {
   memoize<T>(produce: () => T): T;
   memoize<T>(produce: () => T | Promise<T>): T | Promise<T> {
     if (this.#urlTransport) {
-      return this.#urlTransport.memoize(produce);
+      const value = this.#urlTransport.memoize(produce);
+      if (this.#interactions === 0) this.#memoized.push(value);
+      return value;
     }
     return produce();
   }
