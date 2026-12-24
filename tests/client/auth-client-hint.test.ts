@@ -151,6 +151,20 @@ describe('AuthClient account hint', () => {
     expect(browser.url().searchParams.has('hint')).toBe(false);
   });
 
+  it.each([
+    ['expired', { expiration: 1n, held: true }],
+    ['signed-in-elsewhere', { expiration: inAnHour(), held: false }],
+  ])('should send no hint where the sign-in is %s', async (state, record) => {
+    const { client, stateStorage, principal } = await signedIn();
+    vi.spyOn(stateStorage, 'get').mockReturnValue({ principal, ...record });
+    stateStorage.set(SLOTS.state, { principal, expiration: record.expiration });
+    expect(client.getStatus().state).toBe(state);
+
+    click(() => [client.signIn()]);
+
+    expect(browser.url().searchParams.has('hint')).toBe(false);
+  });
+
   it('should add no hint of its own under prompt none', async () => {
     const { client } = await signedIn({ prompt: 'none' });
 
