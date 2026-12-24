@@ -240,22 +240,12 @@ export interface AuthClientBaseOptions {
   prompt?: 'none' | 'login';
 
   /**
-   * The account this application knows the user by, which is the principal
-   * {@link AuthClient.getStatus} names.
+   * The account to open Internet Identity on, or to re-issue for under
+   * {@link prompt} `'none'`. Defaults to the signed-in account, except under
+   * `'none'`.
    *
-   * Sent as text in a `hint` query param on the authorize URL. Internet Identity
-   * uses it to pick which session a {@link prompt} `'none'` request resolves to
-   * when the user has more than one for this app, and, where it supports that,
-   * which identity it opens on otherwise. When signing in, the user can still
-   * pick another one. Internet Identity may not know the account, so don't take
-   * an answer as coming from the one named here. Inspired by OpenID Connect's
-   * `login_hint`.
-   *
-   * When omitted, a signed-in client sends its own account, except under
-   * {@link prompt} `'none'`. With the `'window'` {@link transport} that is the
-   * account signed in when the window opens. With `'redirect'` it is the one
-   * signed in when the client is constructed, and a flow sends it on every trip;
-   * an account signed in during the flow is for Internet Identity to remember.
+   * Sent as text in a `hint` query param on the authorize URL. Inspired by
+   * OpenID Connect's `login_hint`.
    */
   hint?: Principal;
 
