@@ -62,6 +62,8 @@ function stubWindowOpen() {
   };
 }
 
+const openSignerWindows: { closed: boolean }[] = [];
+
 /** Opens windows that connect, and answer a request when the test says so. */
 function stubSignerWindows() {
   const popups: { closed: boolean; close: () => void }[] = [];
@@ -80,6 +82,7 @@ function stubSignerWindows() {
       },
       focus: () => {},
       postMessage: (request: Request) => {
+        if (popup.closed) return;
         const { id, method } = request;
         if (method === 'icrc29_status') {
           queueMicrotask(() => respond({ jsonrpc: '2.0', id, result: 'ready' }));
@@ -89,6 +92,7 @@ function stubSignerWindows() {
       },
     };
     popups.push(popup);
+    openSignerWindows.push(popup);
     hints.push(new URL(url).searchParams.get('hint'));
     return popup;
   });
@@ -135,6 +139,7 @@ describe('AuthClient account hint', () => {
 
   afterEach(() => {
     browser.popup.close();
+    for (const popup of openSignerWindows.splice(0)) popup.closed = true;
     for (const client of clients.splice(0)) client.dispose();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

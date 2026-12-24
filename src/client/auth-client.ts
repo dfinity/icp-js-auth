@@ -613,7 +613,7 @@ export class AuthClient {
       accountHint = this.#accountHint();
 
       // A redirect flow in progress keeps its transport, which holds its replay.
-      if (accountHint !== previousHint) {
+      if (accountHint !== previousHint && !this.#disposed) {
         if (this.#interactions === 0) this.#replaceSigner();
         else this.#signerOutdated = this.#urlTransport === undefined;
       }

@@ -949,6 +949,21 @@ describe('AuthClient', () => {
     expect(FakeTransport.last()).toBe(transport);
   });
 
+  it('should not replace its signer when another client disposes it in the same change', async () => {
+    const stateStorage = new MemoryStateStorage();
+    const first = track(new AuthClient({ stateStorage }));
+    const second = track(new AuthClient({ stateStorage }));
+    first.subscribe(() => second.dispose());
+    const created = FakeTransport.instances.length;
+
+    stateStorage.set(SLOTS.state, {
+      principal: Principal.selfAuthenticating(new Uint8Array([1, 2, 3])),
+      expiration: BigInt(Date.now() + 60_000) * 1_000_000n,
+    });
+
+    expect(FakeTransport.instances.length).toBe(created + 1);
+  });
+
   it('should pass a normalized sso search param to the transport', async () => {
     track(new AuthClient({ ssoDomain: ' DFINITY.org ' }));
     const url = new URL((await FakeTransport.last().options.url) ?? '');
