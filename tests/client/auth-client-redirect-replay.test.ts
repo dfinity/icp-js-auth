@@ -154,4 +154,71 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       client2.dispose();
     },
   );
+
+  describe('account hint', () => {
+    const attributes = (client: AuthClient) =>
+      client.requestAttributes({ keys: ['email'], nonce: async () => new Uint8Array(32) });
+    const signInThenAsk = async (client: AuthClient) => {
+      await client.signIn();
+      await attributes(client);
+    };
+
+    /** Runs a flow on one load until it leaves, and answers with where it went and the return. */
+    async function leave(hash: string, run: (client: AuthClient) => Promise<unknown>) {
+      const { assign } = stubLoad(hash);
+      const client = new AuthClient({
+        transport: 'redirect',
+        credentialStorage: new LocalCredentialStorage(),
+      });
+      void run(client).catch(() => undefined);
+      await vi.waitFor(() => expect(assign).toHaveBeenCalledOnce());
+      const principal = client.getPrincipal()?.toText();
+      client.dispose();
+
+      const url = new URL(assign.mock.calls[0][0]);
+      const fragment = new URLSearchParams(url.hash.slice(1));
+      const sent = JSON.parse(fragment.get('message') as string) as Request | Request[];
+      const requests = Array.isArray(sent) ? sent : [sent];
+      const responses = await Promise.all(requests.map(answer));
+      return {
+        hint: url.searchParams.get('hint'),
+        methods: requests.map(({ method }) => method),
+        principal,
+        returnHash: `#${new URLSearchParams({ message: JSON.stringify(responses), state: fragment.get('state') as string })}`,
+      };
+    }
+
+    it('names the account of the sign-in before it in the flow, which itself sends none', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      expect(signingIn.methods).toEqual(['ii_session_delegation']);
+      expect(signingIn.hint).toBeNull();
+
+      const asking = await leave(signingIn.returnHash, signInThenAsk);
+      expect(asking.methods).toEqual(['ii-icrc3-attributes']);
+      expect(asking.principal).toBeDefined();
+      expect(asking.hint).toBe(asking.principal);
+    });
+
+    it('sends none for a later sign-in, after a question that did or together with one', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      await leave(signingIn.returnHash, signInThenAsk);
+
+      const askThenSignIn = async (client: AuthClient) => {
+        await attributes(client);
+        await client.signIn();
+      };
+      const asking = await leave('', askThenSignIn);
+      expect(asking.hint).toBe(asking.principal);
+      const signingInAgain = await leave(asking.returnHash, askThenSignIn);
+      expect(signingInAgain.methods).toEqual(['ii_session_delegation']);
+      expect(signingInAgain.hint).toBeNull();
+
+      const together = await leave('', (client) =>
+        Promise.all([attributes(client), client.signIn()]),
+      );
+      expect(together.principal).toBeDefined();
+      expect(together.methods).toHaveLength(2);
+      expect(together.hint).toBeNull();
+    });
+  });
 });

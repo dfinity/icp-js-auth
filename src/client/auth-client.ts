@@ -11,7 +11,7 @@ import {
   type PartialIdentity,
 } from '@icp-sdk/core/identity';
 import { Principal } from '@icp-sdk/core/principal';
-import { Signer } from '@icp-sdk/signer';
+import { Signer, type Transport } from '@icp-sdk/signer';
 import { PostMessageTransport, UrlTransport } from '@icp-sdk/signer/web';
 import { fromBase64, toBase64 } from './base64.js';
 import type { Credential, CredentialStorage } from './credentials/credential-storage.js';
@@ -240,12 +240,25 @@ export interface AuthClientBaseOptions {
   prompt?: 'none' | 'login';
 
   /**
-   * The account to re-issue for, which is the principal the state names.
+   * The account this application knows the user by, which is the principal
+   * {@link AuthClient.getStatus} names.
    *
-   * Sent as text in a `hint` query param on the authorize URL; Internet Identity
+   * Sent as text in a `hint` query param on the authorize URL. Internet Identity
    * uses it to pick which session a {@link prompt} `'none'` request resolves to
-   * when the user has more than one for this app. Inspired by OpenID Connect's
-   * `login_hint`.
+   * when the user has more than one for this app, and, where it supports that,
+   * which identity {@link AuthClient.requestNotificationConsent} and
+   * {@link AuthClient.requestAttributes} open on when asked without a sign-in.
+   * Inspired by OpenID Connect's `login_hint`.
+   *
+   * Rarely needed for those two: when it is omitted, a signed-in client sends
+   * its current account by itself whenever it opens Internet Identity for them
+   * alone. Opening it for a sign-in sends none, also when they are asked along
+   * with it, so the user can pick another identity, and neither does
+   * {@link prompt} `'none'`. A value set here is sent every time, sign-ins
+   * included.
+   *
+   * A preference and not proof: Internet Identity may answer for another
+   * account, so don't take an answer as coming from the account named here.
    */
   hint?: Principal;
 
@@ -595,7 +608,8 @@ export class AuthClient {
     // `openid` is, means a client is configured for one authorize intent —
     // construct a separate client for a silent re-issue and for an interactive
     // sign-in. Both share this client's storage, so whichever resolves populates
-    // the same session.
+    // the same session. A client given no hint has its account added when it
+    // opens the provider, in `#withAccountHint`.
     if (options.prompt) {
       identityProviderUrl.searchParams.set('prompt', options.prompt);
     }
@@ -619,19 +633,25 @@ export class AuthClient {
           })
         : identityProviderUrl.toString();
 
+    const { location } = globalThis;
     const transport =
       options.transport === 'redirect'
         ? new UrlTransport({
             url,
+            // Added where the page leaves, because one flow can leave more than
+            // once, and the journal sends each to the URL the first one had.
+            location: {
+              hash: location.hash,
+              pathname: location.pathname,
+              search: location.search,
+              assign: (target) => location.assign(this.#withAccountHint(target.toString())),
+            },
             // The callback is this page: a fresh visit starts the flow and the
             // provider's return lands back here to replay it. Drop any query
             // and fragment so it stays stable across the redirect.
-            callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
+            callbackUrl: `${location.origin}${location.pathname}`,
           })
-        : new PostMessageTransport({
-            url,
-            windowOpenerFeatures: options.windowOpenerFeatures,
-          });
+        : this.#windowTransport(url);
     this.#urlTransport = transport instanceof UrlTransport ? transport : undefined;
 
     // Journal the derivation origin so it survives the top-level redirect: the
@@ -659,6 +679,43 @@ export class AuthClient {
     // Eagerly start restoring a previous session from storage.
     // The result is awaited in getIdentity() before returning.
     this.#init();
+  }
+
+  /** The window transport, which decides on the account hint for each window it opens. */
+  #windowTransport(url: string | Promise<string>): Transport {
+    const { windowOpenerFeatures } = this.#options;
+    const transport = new PostMessageTransport({ url, windowOpenerFeatures });
+    return {
+      establishChannel: () => {
+        if (this.#accountHint() === undefined) return transport.establishChannel();
+        // The window opens within this call, and a `signIn` made right after it
+        // shares that window, so whether it is for a sign-in is only known once
+        // the caller's own code has run. A promised URL waits for that.
+        return new PostMessageTransport({
+          url: Promise.resolve(url).then((authorizeUrl) => this.#withAccountHint(authorizeUrl)),
+          windowOpenerFeatures,
+        }).establishChannel();
+      },
+    };
+  }
+
+  /**
+   * The signed-in account, where the identity provider is opened without a
+   * sign-in and the application named no account itself.
+   */
+  #accountHint(): string | undefined {
+    const { hint, prompt } = this.#options;
+    if (hint !== undefined || prompt === 'none' || this.#signingIn !== null) return undefined;
+    const status = this.#readStatus();
+    return status.state === 'signed-in' ? status.principal.toText() : undefined;
+  }
+
+  #withAccountHint(authorizeUrl: string): string {
+    const hint = this.#accountHint();
+    if (hint === undefined) return authorizeUrl;
+    const url = new URL(authorizeUrl);
+    url.searchParams.set('hint', hint);
+    return url.toString();
   }
 
   /**
