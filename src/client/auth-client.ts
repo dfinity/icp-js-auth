@@ -473,11 +473,11 @@ export class AuthClient {
   readonly #consenting = new Set<Promise<void>>();
   #stateStorage: StateStorage;
   #signer: Signer;
-  // Set only in window mode: a signer whose windows open with the given account
-  // as the hint.
-  #createWindowSigner: ((accountHint: string | undefined) => Signer) | undefined;
-  // The account hint `#signer` was created with.
+  // The account hint `#signer` was created with, in window mode.
   #signerAccountHint: string | undefined;
+  // The identity provider URL a signer opens, without the account hint of window mode.
+  readonly #authorizeUrl: string | Promise<string>;
+  readonly #derivationOrigin: string | undefined | Promise<string | undefined>;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
@@ -669,24 +669,11 @@ export class AuthClient {
       });
     }
 
+    this.#authorizeUrl = url;
+    this.#derivationOrigin = derivationOrigin;
     if (this.#urlTransport !== undefined) {
       this.#signer = new Signer({ transport: this.#urlTransport, derivationOrigin });
     } else {
-      this.#createWindowSigner = (accountHint) =>
-        new Signer({
-          transport: new PostMessageTransport({
-            url:
-              accountHint === undefined
-                ? url
-                : Promise.resolve(url).then((authorizeUrl) => {
-                    const hintedUrl = new URL(authorizeUrl);
-                    hintedUrl.searchParams.set('hint', accountHint);
-                    return hintedUrl.toString();
-                  }),
-            windowOpenerFeatures: options.windowOpenerFeatures,
-          }),
-          derivationOrigin,
-        });
       this.#signerAccountHint = this.#accountHint();
       this.#signer = this.#createWindowSigner(this.#signerAccountHint);
     }
@@ -694,6 +681,25 @@ export class AuthClient {
     // Eagerly start restoring a previous session from storage.
     // The result is awaited in getIdentity() before returning.
     this.#init();
+  }
+
+  /** A signer whose windows open with `accountHint` as the hint, where it is given. */
+  #createWindowSigner(accountHint: string | undefined): Signer {
+    const url =
+      accountHint === undefined
+        ? this.#authorizeUrl
+        : Promise.resolve(this.#authorizeUrl).then((authorizeUrl) => {
+            const hintedUrl = new URL(authorizeUrl);
+            hintedUrl.searchParams.set('hint', accountHint);
+            return hintedUrl.toString();
+          });
+    return new Signer({
+      transport: new PostMessageTransport({
+        url,
+        windowOpenerFeatures: this.#options.windowOpenerFeatures,
+      }),
+      derivationOrigin: this.#derivationOrigin,
+    });
   }
 
   /** The signed-in account, unless the application set a hint or `prompt: 'none'`. */
@@ -981,16 +987,14 @@ export class AuthClient {
   }
 
   #beginInteraction(): void {
-    if (this.#interactions === 0) this.#renewWindowSigner();
+    if (this.#interactions === 0 && this.#urlTransport === undefined) {
+      const accountHint = this.#accountHint();
+      if (accountHint !== this.#signerAccountHint) {
+        this.#signerAccountHint = accountHint;
+        this.#signer = this.#createWindowSigner(accountHint);
+      }
+    }
     this.#interactions += 1;
-  }
-
-  /** Replaces the window signer where the signed-in account is no longer the one it hints at. */
-  #renewWindowSigner(): void {
-    const accountHint = this.#accountHint();
-    if (this.#createWindowSigner === undefined || accountHint === this.#signerAccountHint) return;
-    this.#signerAccountHint = accountHint;
-    this.#signer = this.#createWindowSigner(accountHint);
   }
 
   /**
