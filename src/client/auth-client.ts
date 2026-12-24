@@ -11,7 +11,7 @@ import {
   type PartialIdentity,
 } from '@icp-sdk/core/identity';
 import { Principal } from '@icp-sdk/core/principal';
-import { Signer, type Transport } from '@icp-sdk/signer';
+import { Signer } from '@icp-sdk/signer';
 import { PostMessageTransport, UrlTransport } from '@icp-sdk/signer/web';
 import { fromBase64, toBase64 } from './base64.js';
 import type { Credential, CredentialStorage } from './credentials/credential-storage.js';
@@ -473,6 +473,11 @@ export class AuthClient {
   readonly #consenting = new Set<Promise<void>>();
   #stateStorage: StateStorage;
   #signer: Signer;
+  // Set only in window mode: a signer whose windows open with the given account
+  // as the hint.
+  #createWindowSigner: ((accountHint: string | undefined) => Signer) | undefined;
+  // The account hint `#signer` was created with.
+  #signerAccountHint: string | undefined;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
@@ -610,7 +615,7 @@ export class AuthClient {
       identityProviderUrl.searchParams.set('prompt', options.prompt);
     }
     // A redirect flow sends every trip to the URL it started with, so the
-    // account goes in here. The window transport adds it to each window instead.
+    // account goes in here. In window mode the signer is created with it instead.
     const hint =
       options.hint?.toText() ??
       (options.transport === 'redirect' ? this.#accountHint() : undefined);
@@ -634,17 +639,15 @@ export class AuthClient {
           })
         : identityProviderUrl.toString();
 
-    const transport =
-      options.transport === 'redirect'
-        ? new UrlTransport({
-            url,
-            // The callback is this page: a fresh visit starts the flow and the
-            // provider's return lands back here to replay it. Drop any query
-            // and fragment so it stays stable across the redirect.
-            callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
-          })
-        : this.#windowTransport(url);
-    this.#urlTransport = transport instanceof UrlTransport ? transport : undefined;
+    if (options.transport === 'redirect') {
+      this.#urlTransport = new UrlTransport({
+        url,
+        // The callback is this page: a fresh visit starts the flow and the
+        // provider's return lands back here to replay it. Drop any query
+        // and fragment so it stays stable across the redirect.
+        callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
+      });
+    }
 
     // Journal the derivation origin so it survives the top-level redirect: the
     // return load reconstructs this client from a query-less callback URL, so
@@ -666,40 +669,31 @@ export class AuthClient {
       });
     }
 
-    this.#signer = new Signer({ transport, derivationOrigin });
+    if (this.#urlTransport !== undefined) {
+      this.#signer = new Signer({ transport: this.#urlTransport, derivationOrigin });
+    } else {
+      this.#createWindowSigner = (accountHint) =>
+        new Signer({
+          transport: new PostMessageTransport({
+            url:
+              accountHint === undefined
+                ? url
+                : Promise.resolve(url).then((authorizeUrl) => {
+                    const hintedUrl = new URL(authorizeUrl);
+                    hintedUrl.searchParams.set('hint', accountHint);
+                    return hintedUrl.toString();
+                  }),
+            windowOpenerFeatures: options.windowOpenerFeatures,
+          }),
+          derivationOrigin,
+        });
+      this.#signerAccountHint = this.#accountHint();
+      this.#signer = this.#createWindowSigner(this.#signerAccountHint);
+    }
 
     // Eagerly start restoring a previous session from storage.
     // The result is awaited in getIdentity() before returning.
     this.#init();
-  }
-
-  /** The window transport, which adds the account hint to each window it opens. */
-  #windowTransport(url: string | Promise<string>): Transport {
-    const { windowOpenerFeatures } = this.#options;
-    const transport = new PostMessageTransport({ url, windowOpenerFeatures });
-    // Kept once resolved, so a later window opens at its URL directly.
-    let authorizeUrl = url;
-    if (typeof url !== 'string') {
-      void url.then((resolved) => {
-        authorizeUrl = resolved;
-      });
-    }
-    return {
-      establishChannel: () => {
-        const hint = this.#accountHint();
-        if (hint === undefined) return transport.establishChannel();
-        const withHint = (resolved: string): string => {
-          const hinted = new URL(resolved);
-          hinted.searchParams.set('hint', hint);
-          return hinted.toString();
-        };
-        return new PostMessageTransport({
-          url:
-            typeof authorizeUrl === 'string' ? withHint(authorizeUrl) : authorizeUrl.then(withHint),
-          windowOpenerFeatures,
-        }).establishChannel();
-      },
-    };
   }
 
   /** The signed-in account, unless the application set a hint or `prompt: 'none'`. */
@@ -987,7 +981,16 @@ export class AuthClient {
   }
 
   #beginInteraction(): void {
+    if (this.#interactions === 0) this.#renewWindowSigner();
     this.#interactions += 1;
+  }
+
+  /** Replaces the window signer where the signed-in account is no longer the one it hints at. */
+  #renewWindowSigner(): void {
+    const accountHint = this.#accountHint();
+    if (this.#createWindowSigner === undefined || accountHint === this.#signerAccountHint) return;
+    this.#signerAccountHint = accountHint;
+    this.#signer = this.#createWindowSigner(accountHint);
   }
 
   /**

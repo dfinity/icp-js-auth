@@ -8,7 +8,7 @@ import { slotsFor } from '../../src/client/slots.ts';
 import { MemoryStateStorage } from '../../src/client/state/memory-state-storage.ts';
 
 // Against the real `PostMessageTransport`, because what matters here is the URL
-// the window opens at within the click.
+// the window ends up at.
 
 const SLOTS = slotsFor();
 
@@ -51,8 +51,13 @@ function stubWindowOpen() {
   return {
     open,
     popup,
-    /** The URL the window opened at, within the click. */
-    url: () => new URL(open.mock.lastCall?.[0] as string),
+    /** The URL the window opened at, or was sent to after opening blank. */
+    url: async () => {
+      const openedUrl = open.mock.lastCall?.[0] as string;
+      if (openedUrl !== 'about:blank') return new URL(openedUrl);
+      await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalled());
+      return new URL(popup.location.replace.mock.lastCall?.[0] as string);
+    },
   };
 }
 
@@ -88,8 +93,8 @@ describe('AuthClient account hint', () => {
   });
 
   async function signedIn(options: AuthClientCreateOptions = {}) {
-    const credentialStorage = new MemoryCredentialStorage();
-    const stateStorage = new MemoryStateStorage();
+    const credentialStorage = options.credentialStorage ?? new MemoryCredentialStorage();
+    const stateStorage = options.stateStorage ?? new MemoryStateStorage();
     const session = await credentialStorage.create();
     const chain = await DelegationChain.create(
       session,
@@ -99,11 +104,11 @@ describe('AuthClient account hint', () => {
     await credentialStorage.set(SLOTS.session, { identity: session, chain });
     const principal = principalOf(account.key as SignIdentity);
     stateStorage.set(SLOTS.state, { principal, expiration: inAnHour() });
-    const client = new AuthClient({ credentialStorage, stateStorage, ...options });
+    const client = new AuthClient({ ...options, credentialStorage, stateStorage });
     clients.push(client);
     await client.ready();
     expect(client.getPrincipal()?.toText()).toBe(principal.toText());
-    return { client, stateStorage, principal };
+    return { client, credentialStorage, stateStorage, principal };
   }
 
   it.each<[string, (client: AuthClient) => Promise<unknown>[]]>([
@@ -117,8 +122,9 @@ describe('AuthClient account hint', () => {
 
     click(() => ask(client));
 
-    expect(browser.url().origin + browser.url().pathname).toBe('https://id.ai/authorize');
-    expect(browser.url().searchParams.get('hint')).toBe(principal.toText());
+    const url = await browser.url();
+    expect(url.origin + url.pathname).toBe('https://id.ai/authorize');
+    expect(url.searchParams.get('hint')).toBe(principal.toText());
     expect(browser.open).toHaveBeenCalledOnce();
   });
 
@@ -128,8 +134,8 @@ describe('AuthClient account hint', () => {
 
     click(() => [client.signIn()]);
 
-    expect(browser.url().searchParams.get('sso')).toBe('dfinity.org');
-    expect(browser.url().searchParams.get('hint')).toBe(principal.toText());
+    expect((await browser.url()).searchParams.get('sso')).toBe('dfinity.org');
+    expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
   });
 
   it('should send the hint option instead where one is given', async () => {
@@ -138,7 +144,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect(browser.url().searchParams.get('hint')).toBe('2vxsx-fae');
+    expect((await browser.url()).searchParams.get('hint')).toBe('2vxsx-fae');
   });
 
   it('should send no hint where nobody is signed in', async () => {
@@ -148,7 +154,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect(browser.url().searchParams.has('hint')).toBe(false);
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 
   it.each([
@@ -162,7 +168,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [client.signIn()]);
 
-    expect(browser.url().searchParams.has('hint')).toBe(false);
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 
   it('should add no hint of its own under prompt none', async () => {
@@ -170,7 +176,7 @@ describe('AuthClient account hint', () => {
 
     click(() => [consent(client)]);
 
-    expect(browser.url().searchParams.has('hint')).toBe(false);
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 
   it('should follow the account signed in when the window opens', async () => {
@@ -184,7 +190,36 @@ describe('AuthClient account hint', () => {
     click(() => [consent(client)]);
 
     expect(next.toText()).not.toBe(principal.toText());
-    expect(browser.url().searchParams.get('hint')).toBe(next.toText());
+    expect((await browser.url()).searchParams.get('hint')).toBe(next.toText());
+  });
+
+  it('should follow a sign-in by another client', async () => {
+    const storage = {
+      credentialStorage: new MemoryCredentialStorage(),
+      stateStorage: new MemoryStateStorage(),
+    };
+    const client = new AuthClient(storage);
+    clients.push(client);
+    await client.ready();
+    expect(client.isAuthenticated()).toBe(false);
+
+    const { principal } = await signedIn(storage);
+    click(() => [consent(client)]);
+
+    expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
+  });
+
+  it('should send no hint after a sign-out by another client', async () => {
+    const { client, stateStorage, credentialStorage } = await signedIn();
+    const otherClient = new AuthClient({ stateStorage, credentialStorage });
+    clients.push(otherClient);
+    await otherClient.ready();
+
+    await otherClient.signOut();
+    expect(client.isAuthenticated()).toBe(false);
+    click(() => [consent(client)]);
+
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 
   it('should send no hint after a sign-out', async () => {
@@ -193,6 +228,6 @@ describe('AuthClient account hint', () => {
     await client.signOut();
     click(() => [consent(client)]);
 
-    expect(browser.url().searchParams.has('hint')).toBe(false);
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 });
