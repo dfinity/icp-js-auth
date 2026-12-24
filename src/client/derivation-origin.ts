@@ -44,11 +44,28 @@ class DerivationOriginReadError extends Error {
   }
 }
 
+/**
+ * Thrown where a client built with `derivationOriginFile: 'required'` needs the
+ * derivation origin and the page declares none: the file at
+ * {@link DERIVATION_ORIGIN_PATH} is missing, doesn't hold one origin, or could
+ * not be read. The request it was for is not sent. A later sign-in reads the
+ * file again.
+ */
+export class DerivationOriginNotDeclaredError extends Error {
+  constructor(options?: ErrorOptions) {
+    super(`This page declares no derivation origin at ${DERIVATION_ORIGIN_PATH}`, options);
+    this.name = 'DerivationOriginNotDeclaredError';
+  }
+}
+
 /** The declared derivation origin on this page load, and how it was obtained. */
 interface DeclaredDerivationOriginRead {
   promise: Promise<string | undefined>;
   settled: boolean;
   declaredOrigin?: string;
+  /** The latest read of the file itself, which rejects when it gave no origin. */
+  fileRead: Promise<string>;
+  fileReadFailed: boolean;
 }
 
 /**
@@ -58,6 +75,52 @@ interface DeclaredDerivationOriginRead {
  * `declaredOrigin` directly instead of a promise.
  */
 let declaredDerivationOriginRead: DeclaredDerivationOriginRead | undefined;
+
+/**
+ * The read of the file shared by every caller on this page load, started by
+ * the first of them.
+ */
+const pageRead = (): DeclaredDerivationOriginRead => {
+  if (declaredDerivationOriginRead === undefined) {
+    const fileRead = readFileAndCache();
+    const cached = readCache();
+    const read: DeclaredDerivationOriginRead =
+      cached === undefined
+        ? {
+            promise: fileRead.catch(() => undefined),
+            settled: false,
+            fileRead,
+            fileReadFailed: false,
+          }
+        : {
+            promise: Promise.resolve(cached.declaredOrigin),
+            settled: true,
+            ...cached,
+            fileRead,
+            fileReadFailed: false,
+          };
+    void read.promise.then((declaredOrigin) => {
+      read.declaredOrigin = declaredOrigin;
+      read.settled = true;
+    });
+    watchFileRead(read);
+    declaredDerivationOriginRead = read;
+  }
+  return declaredDerivationOriginRead;
+};
+
+/**
+ * Records on `read` whether its file read gave no origin.
+ * @param read - The page's read.
+ */
+const watchFileRead = (read: DeclaredDerivationOriginRead): void => {
+  const { fileRead } = read;
+  fileRead.catch(() => {
+    if (read.fileRead === fileRead) {
+      read.fileReadFailed = true;
+    }
+  });
+};
 
 /**
  * The derivation origin this page's origin declares at
@@ -75,25 +138,43 @@ export const readDeclaredDerivationOrigin = ():
   | string
   | undefined
   | Promise<string | undefined> => {
-  if (declaredDerivationOriginRead === undefined) {
-    const fileRead = readFile().then((declaredOrigin) => {
-      writeCache(declaredOrigin);
-      return declaredOrigin;
-    }, handleReadFailure);
-    const cached = readCache();
-    const read: DeclaredDerivationOriginRead =
-      cached === undefined
-        ? { promise: fileRead, settled: false }
-        : { promise: Promise.resolve(cached.declaredOrigin), settled: true, ...cached };
-    void read.promise.then((declaredOrigin) => {
-      read.declaredOrigin = declaredOrigin;
-      read.settled = true;
-    });
-    declaredDerivationOriginRead = read;
+  const read = pageRead();
+  return read.settled ? read.declaredOrigin : read.promise;
+};
+
+/**
+ * The derivation origin this page's origin declares at
+ * {@link DERIVATION_ORIGIN_PATH}, where the page has to declare one.
+ *
+ * A cached declaration is used at once, as {@link readDeclaredDerivationOrigin}
+ * does. A cached absence is not: the caller waits for the file. Where the file
+ * gives no origin, the promise rejects, and the next call reads the file again.
+ * @throws {DerivationOriginNotDeclaredError} Asynchronously, when the file gives
+ * no origin.
+ */
+export const readRequiredDerivationOrigin = (): string | Promise<string> => {
+  const read = pageRead();
+  if (read.settled && read.declaredOrigin !== undefined) {
+    return read.declaredOrigin;
   }
-  return declaredDerivationOriginRead.settled
-    ? declaredDerivationOriginRead.declaredOrigin
-    : declaredDerivationOriginRead.promise;
+  if (read.fileReadFailed) {
+    read.fileRead = readFileAndCache();
+    read.fileReadFailed = false;
+    watchFileRead(read);
+  }
+  return read.fileRead.catch((cause: unknown) => {
+    throw new DerivationOriginNotDeclaredError({ cause });
+  });
+};
+
+/**
+ * Reads the file and caches what it declares for the next page load.
+ * @throws {DerivationOriginReadError} Asynchronously, as {@link readFile} does.
+ */
+const readFileAndCache = (): Promise<string> => {
+  const fileRead = readFile();
+  void fileRead.then(writeCache, handleReadFailure);
+  return fileRead;
 };
 
 /**

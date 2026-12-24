@@ -16,7 +16,7 @@ import { PostMessageTransport, UrlTransport } from '@icp-sdk/signer/web';
 import { fromBase64, toBase64 } from './base64.js';
 import type { Credential, CredentialStorage } from './credentials/credential-storage.js';
 import { IdbCredentialStorage } from './credentials/idb-credential-storage.js';
-import { readDeclaredDerivationOrigin } from './derivation-origin.js';
+import { readDeclaredDerivationOrigin, readRequiredDerivationOrigin } from './derivation-origin.js';
 import { watchActivity, watchForeground } from './foreground-refresh.js';
 import {
   NotificationConsent,
@@ -185,9 +185,9 @@ export interface AuthClientBaseOptions {
   agentOptions?: Omit<HttpAgentOptions, 'identity'>;
 
   /**
-   * Derivation origin for the identity provider. When omitted, the client reads
-   * the one this page's origin declares at `/.well-known/ii-derivation-origin`,
-   * and uses the page's own origin when it declares none.
+   * Derivation origin for the identity provider. When omitted, the client takes
+   * it from the file the page's origin serves at `/.well-known/ii-derivation-origin`,
+   * as `derivationOriginFile` says.
    * @see https://github.com/dfinity/internet-identity/blob/main/docs/internet-identity-spec.adoc
    */
   derivationOrigin?: string | URL;
@@ -272,12 +272,62 @@ export interface AuthClientBaseOptions {
 }
 
 /**
+ * Where an {@link AuthClient} takes its derivation origin from: the
+ * `derivationOrigin` option, or the file the page's origin serves at
+ * `/.well-known/ii-derivation-origin`.
+ *
+ * - `'optional'` (default): the client reads the file and uses the origin it
+ *   declares. A page load after the first uses what the previous one read at
+ *   once, and reads the file again in the background for the next one. Where the
+ *   page declares none, or the file can't be read in time, the client uses the
+ *   page's own origin.
+ * - `'required'`: the client reads the file as with `'optional'`, but a page
+ *   that declares no origin is an error instead of a fallback. A page load after
+ *   the first waits for the file unless the previous one read a declared
+ *   origin. Where the file is missing, doesn't hold one origin, or can't be
+ *   read in time, every request to the identity provider rejects with
+ *   {@link DerivationOriginNotDeclaredError} and nothing is sent: a signer window
+ *   that opened closes, and a redirect doesn't happen. The next request reads
+ *   the file again. Use it where users' principals must stay on the declared
+ *   origin, so a missing file can't sign them in to different principals.
+ * - `'ignored'`: the client never requests the file and uses the page's own
+ *   origin. Use it where the page publishes no file, so no request for it is
+ *   made.
+ *
+ * `'required'` and `'ignored'` can't be combined with `derivationOrigin`.
+ */
+export type DerivationOriginFile = 'optional' | 'required' | 'ignored';
+
+/**
  * Options for creating an {@link AuthClient}.
  *
  * At most one one-click sign-in entry point may be set: `openIdProvider` for a
- * hardcoded provider, or `ssoDomain` for an organization's own SSO.
+ * hardcoded provider, or `ssoDomain` for an organization's own SSO. A
+ * `derivationOrigin` can't be combined with a `derivationOriginFile` of
+ * `'required'` or `'ignored'`.
  */
 export type AuthClientCreateOptions = AuthClientBaseOptions &
+  (
+    | {
+        /**
+         * Whether the client reads the derivation origin from the file the page's
+         * origin serves at `/.well-known/ii-derivation-origin`, and what a page
+         * that declares none gets. See {@link DerivationOriginFile}.
+         * @default 'optional'
+         */
+        derivationOriginFile?: 'optional';
+      }
+    | {
+        derivationOrigin?: undefined;
+        /**
+         * Whether the client reads the derivation origin from the file the page's
+         * origin serves at `/.well-known/ii-derivation-origin`, and what a page
+         * that declares none gets. See {@link DerivationOriginFile}.
+         * @default 'optional'
+         */
+        derivationOriginFile: 'required' | 'ignored';
+      }
+  ) &
   (
     | {
         /**
@@ -462,10 +512,18 @@ export class AuthClient {
   // after one finishes it before leaving the page.
   readonly #consenting = new Set<Promise<void>>();
   #stateStorage: StateStorage;
-  #signer: Signer;
+  #signer!: Signer;
+  // The authorize URL every transport is built for, before a declared
+  // derivation origin is added to it.
+  readonly #authorizeUrl: string;
+  // Set once the derivation origin of the current signer rejects.
+  #derivationOriginFailed = false;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
+  // What the application memoized in redirect mode ahead of its requests, in
+  // call order, for the journal of a new transport.
+  #memoized: unknown[] = [];
   #options: AuthClientCreateOptions;
   #initPromise: Promise<void> | null = null;
   // Signer interactions this client has in flight. One lock covers all of them:
@@ -478,6 +536,15 @@ export class AuthClient {
   readonly #sso: SsoStatusChecker | undefined;
 
   constructor(options: AuthClientCreateOptions = {}) {
+    if (
+      options.derivationOrigin !== undefined &&
+      options.derivationOriginFile !== undefined &&
+      options.derivationOriginFile !== 'optional'
+    ) {
+      throw new Error(
+        `derivationOrigin and derivationOriginFile '${options.derivationOriginFile}' are mutually exclusive`,
+      );
+    }
     this.#options = options;
     this.#credentialStorage = options.credentialStorage ?? new IdbCredentialStorage();
     this.#slots = slotsFor(options.namespace);
@@ -574,7 +641,7 @@ export class AuthClient {
       );
       // The SSO ceremony starts before a delegation is requested, so the
       // channel carries the derivation origin too late to resolve the client.
-      // A declared one is added once it is read, below.
+      // A declared one is added once it is read, as the transport is built.
       if (options.derivationOrigin !== undefined) {
         identityProviderUrl.searchParams.set(
           'derivationOrigin',
@@ -609,15 +676,41 @@ export class AuthClient {
       identityProviderUrl.searchParams.set('resumable', 'true');
     }
 
+    this.#authorizeUrl = identityProviderUrl.toString();
+    this.#connect();
+
+    // Eagerly start restoring a previous session from storage.
+    // The result is awaited in getIdentity() before returning.
+    this.#init();
+  }
+
+  /**
+   * Builds the transport and the signer, starting with the derivation origin
+   * they send. Called again for a request after a required derivation origin
+   * was not declared, so that request reads the file again.
+   */
+  #connect(): void {
+    const options = this.#options;
+    const fileMode = options.derivationOriginFile ?? 'optional';
+    const readsFile = options.derivationOrigin === undefined && fileMode !== 'ignored';
+    const identityProviderUrl = new URL(this.#authorizeUrl);
+
     // An SSO client reading its derivation origin from the file has an authorize
-    // URL only once the read is done, which the transport waits for.
-    let resolveAuthorizeUrl: ((authorizeUrl: string) => void) | undefined;
+    // URL only once the read is done, which the transport waits for. So does a
+    // client that requires the file: a URL that rejects closes a window opened
+    // for it, and holds a redirect back.
+    let settleAuthorizeUrl:
+      | { resolve: (authorizeUrl: string) => void; reject: (error: unknown) => void }
+      | undefined;
     const url =
-      options.ssoDomain !== undefined && options.derivationOrigin === undefined
-        ? new Promise<string>((resolve) => {
-            resolveAuthorizeUrl = resolve;
+      readsFile && (options.ssoDomain !== undefined || fileMode === 'required')
+        ? new Promise<string>((resolve, reject) => {
+            settleAuthorizeUrl = { resolve, reject };
           })
         : identityProviderUrl.toString();
+    if (url instanceof Promise) {
+      void url.catch(() => undefined);
+    }
 
     const transport =
       options.transport === 'redirect'
@@ -640,25 +733,34 @@ export class AuthClient {
     // available — the memoized value replays from the journal instead, and a
     // declared one is not read again. In the window flow `memoize` is a
     // passthrough that runs the producer without persisting anything.
+    // `'ignored'` journals an empty string, which the signer sends as no origin:
+    // the journal does not keep `undefined`, so the return load would read the
+    // file.
     const derivationOrigin =
       options.derivationOrigin !== undefined
         ? this.memoize(() => options.derivationOrigin?.toString())
-        : this.memoize(() => readDeclaredDerivationOrigin());
-    if (resolveAuthorizeUrl !== undefined) {
-      const resolve = resolveAuthorizeUrl;
+        : !readsFile
+          ? this.memoize(() => '')
+          : fileMode === 'required'
+            ? this.memoize(() => readRequiredDerivationOrigin())
+            : this.memoize(() => readDeclaredDerivationOrigin());
+    if (settleAuthorizeUrl !== undefined) {
+      const { resolve, reject } = settleAuthorizeUrl;
       void Promise.resolve(derivationOrigin).then((declaredOrigin) => {
-        if (declaredOrigin !== undefined) {
+        if (options.ssoDomain !== undefined && declaredOrigin !== undefined) {
           identityProviderUrl.searchParams.set('derivationOrigin', declaredOrigin);
         }
         resolve(identityProviderUrl.toString());
+      }, reject);
+    }
+    if (derivationOrigin instanceof Promise) {
+      derivationOrigin.catch(() => {
+        this.#derivationOriginFailed = true;
       });
     }
 
     this.#signer = new Signer({ transport, derivationOrigin });
-
-    // Eagerly start restoring a previous session from storage.
-    // The result is awaited in getIdentity() before returning.
-    this.#init();
+    this.#memoized = [];
   }
 
   /**
@@ -938,6 +1040,18 @@ export class AuthClient {
   }
 
   #beginInteraction(): void {
+    // A new interaction after a required derivation origin was not declared
+    // reads the file again, on a transport and signer of its own. The return
+    // load replays the application's memoized values ahead of this interaction,
+    // so they take the same slots in the new journal.
+    if (this.#interactions === 0 && this.#derivationOriginFailed) {
+      this.#derivationOriginFailed = false;
+      const memoized = [...this.#memoized];
+      this.#connect();
+      for (const value of memoized) {
+        void Promise.resolve(this.memoize(() => value)).catch(() => undefined);
+      }
+    }
     this.#interactions += 1;
   }
 
@@ -1839,6 +1953,11 @@ export class AuthClient {
    * earlier results), and keep the result JSON-serializable, since the journal
    * is JSON.
    *
+   * To try again on the same page after `signIn` failed with
+   * `DerivationOriginNotDeclaredError`, call only `signIn` again, or reload the
+   * page. Calling `memoize` again there adds steps that the return load doesn't
+   * run.
+   *
    * In `'window'` mode there is no redirect, so this simply runs `produce` and
    * returns its result without persisting anything.
    *
@@ -1854,7 +1973,9 @@ export class AuthClient {
   memoize<T>(produce: () => T): T;
   memoize<T>(produce: () => T | Promise<T>): T | Promise<T> {
     if (this.#urlTransport) {
-      return this.#urlTransport.memoize(produce);
+      const value = this.#urlTransport.memoize(produce);
+      if (this.#interactions === 0) this.#memoized.push(value);
+      return value;
     }
     return produce();
   }

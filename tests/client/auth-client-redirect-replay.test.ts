@@ -154,4 +154,88 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       client2.dispose();
     },
   );
+
+  it("keeps 'ignored' across the redirect where the return load is built with default options", async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('https://declared.example.com\n')));
+    vi.resetModules();
+    const { AuthClient } = await import('../../src/client/auth-client.ts');
+    const credentialStorage = new LocalCredentialStorage();
+    const nonce = vi.fn(async () => new Uint8Array(32).fill(7));
+    const run = (client: InstanceType<typeof AuthClient>) =>
+      Promise.all([client.requestAttributes({ keys: ['email'], nonce }), client.signIn()]);
+
+    const first = stubLoad('');
+    const client1 = new AuthClient({
+      transport: 'redirect',
+      credentialStorage,
+      derivationOriginFile: 'ignored',
+    });
+    void run(client1).catch(() => undefined);
+    await vi.waitFor(() => expect(first.assign).toHaveBeenCalledOnce());
+    client1.dispose();
+
+    const fragment = new URLSearchParams(first.assign.mock.calls[0][0].split('#')[1]);
+    const sent = JSON.parse(fragment.get('message') as string) as Request[];
+    expect(sent).toHaveLength(2);
+    for (const { params } of sent) expect(params).not.toHaveProperty('icrc95DerivationOrigin');
+    const responses = await Promise.all(sent.map(answer));
+
+    stubLoad(
+      `#${new URLSearchParams({ message: JSON.stringify(responses), state: fragment.get('state') as string })}`,
+    );
+    const client2 = new AuthClient({ transport: 'redirect', credentialStorage });
+    const [attributes, identity] = await run(client2);
+
+    expect(nonce).toHaveBeenCalledOnce();
+    expect(identity.getPrincipal().isAnonymous()).toBe(false);
+    expect(new TextDecoder().decode(attributes.data)).toBe('attributes');
+    client2.dispose();
+  });
+
+  it("replays memoized values in order after a 'required' file read failed and a later sign-in succeeded", async () => {
+    const fetchFile = vi.fn(() => Promise.resolve(new Response(null, { status: 404 })));
+    vi.stubGlobal('fetch', fetchFile);
+    vi.resetModules();
+    const { AuthClient } = await import('../../src/client/auth-client.ts');
+    const { DerivationOriginNotDeclaredError } = await import('../../src/client/index.ts');
+    const credentialStorage = new LocalCredentialStorage();
+
+    const first = stubLoad('');
+    const client1 = new AuthClient({
+      transport: 'redirect',
+      credentialStorage,
+      derivationOriginFile: 'required',
+    });
+    expect(client1.memoize(() => '/inbox')).toBe('/inbox');
+    expect(await client1.memoize(async () => 'draft-1')).toBe('draft-1');
+    await expect(client1.signIn()).rejects.toBeInstanceOf(DerivationOriginNotDeclaredError);
+    expect(first.assign).not.toHaveBeenCalled();
+
+    fetchFile.mockImplementation(() =>
+      Promise.resolve(new Response('https://declared.example.com\n')),
+    );
+    void client1.signIn().catch(() => undefined);
+    await vi.waitFor(() => expect(first.assign).toHaveBeenCalledOnce());
+    client1.dispose();
+
+    const fragment = new URLSearchParams(first.assign.mock.calls[0][0].split('#')[1]);
+    const sent = JSON.parse(fragment.get('message') as string) as Request;
+    expect(sent.params.icrc95DerivationOrigin).toBe('https://declared.example.com');
+
+    stubLoad(
+      `#${new URLSearchParams({ message: JSON.stringify(await answer(sent)), state: fragment.get('state') as string })}`,
+    );
+    const client2 = new AuthClient({ transport: 'redirect', credentialStorage });
+    const produceAgain = vi.fn(() => '/elsewhere');
+    const produceAgainAsync = vi.fn(async () => 'draft-2');
+
+    expect(client2.memoize(produceAgain)).toBe('/inbox');
+    expect(await client2.memoize(produceAgainAsync)).toBe('draft-1');
+    const identity = await client2.signIn();
+
+    expect(identity.getPrincipal().isAnonymous()).toBe(false);
+    expect(produceAgain).not.toHaveBeenCalled();
+    expect(produceAgainAsync).not.toHaveBeenCalled();
+    client2.dispose();
+  });
 });
