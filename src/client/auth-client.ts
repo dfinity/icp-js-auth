@@ -730,11 +730,14 @@ export class AuthClient {
     // available — the memoized value replays from the journal instead, and a
     // declared one is not read again. In the window flow `memoize` is a
     // passthrough that runs the producer without persisting anything.
+    // `'ignored'` journals an empty string, which the signer sends as no origin:
+    // the journal does not keep `undefined`, so the return load would read the
+    // file.
     const derivationOrigin =
       options.derivationOrigin !== undefined
         ? this.memoize(() => options.derivationOrigin?.toString())
         : !readsFile
-          ? undefined
+          ? this.memoize(() => '')
           : fileMode === 'required'
             ? this.memoize(() => readRequiredDerivationOrigin())
             : this.memoize(() => readDeclaredDerivationOrigin());
