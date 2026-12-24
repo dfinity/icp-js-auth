@@ -170,6 +170,7 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
         transport: 'redirect',
         credentialStorage: new LocalCredentialStorage(),
       });
+      await client.ready();
       void run(client).catch(() => undefined);
       await vi.waitFor(() => expect(assign).toHaveBeenCalledOnce());
       const principal = client.getPrincipal()?.toText();
@@ -197,6 +198,36 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       expect(asking.methods).toEqual(['ii-icrc3-attributes']);
       expect(asking.principal).toBeDefined();
       expect(asking.hint).toBeNull();
+    });
+
+    it('sends none after a sign-out by the client', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      const { principal } = await leave(signingIn.returnHash, signInThenAsk);
+      expect(principal).toBeDefined();
+
+      const signingInAgain = await leave('', async (client) => {
+        expect(client.getPrincipal()?.toText()).toBe(principal);
+        await client.signOut();
+        await client.signIn();
+      });
+      expect(signingInAgain.methods).toEqual(['ii_session_delegation']);
+      expect(signingInAgain.hint).toBeNull();
+    });
+
+    it('names the account another client signed in with after the client was created', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      const { principal } = await leave(signingIn.returnHash, signInThenAsk);
+      expect(principal).toBeDefined();
+      const records = Object.entries({ ...localStorage });
+      localStorage.clear();
+
+      const asking = await leave('', async (client) => {
+        expect(client.isAuthenticated()).toBe(false);
+        for (const [key, value] of records) localStorage.setItem(key, value);
+        await attributes(client);
+      });
+      expect(asking.methods).toEqual(['ii-icrc3-attributes']);
+      expect(asking.hint).toBe(principal);
     });
 
     it('names the account signed in at the start on every trip of a flow', async () => {

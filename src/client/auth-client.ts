@@ -465,12 +465,14 @@ export class AuthClient {
   #signer: Signer;
   // The account hint `#signer` was created with, in window mode.
   #signerAccountHint: string | undefined;
-  // The identity provider URL a signer opens, without the account hint of window mode.
+  // The identity provider URL without the account hint.
   readonly #authorizeUrl: string | Promise<string>;
   readonly #derivationOrigin: string | undefined | Promise<string | undefined>;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
+  // Set only in redirect mode: gives the transport the URL it leaves the page for.
+  #resolveRedirectUrl: ((url: string | Promise<string>) => void) | undefined;
   #options: AuthClientCreateOptions;
   #initPromise: Promise<void> | null = null;
   // Signer interactions this client has in flight. One lock covers all of them:
@@ -604,13 +606,8 @@ export class AuthClient {
     if (options.prompt) {
       identityProviderUrl.searchParams.set('prompt', options.prompt);
     }
-    // A redirect flow sends every trip to the URL it started with, so the
-    // account goes in here. In window mode the signer is created with it instead.
-    const hint =
-      options.hint?.toText() ??
-      (options.transport === 'redirect' ? this.#accountHint() : undefined);
-    if (hint !== undefined) {
-      identityProviderUrl.searchParams.set('hint', hint);
+    if (options.hint !== undefined) {
+      identityProviderUrl.searchParams.set('hint', options.hint.toText());
     }
     // The store already carries the intent, so the option only has to override
     // it. Written only when true: absent is what the provider reads as "keep
@@ -631,7 +628,9 @@ export class AuthClient {
 
     if (options.transport === 'redirect') {
       this.#urlTransport = new UrlTransport({
-        url,
+        url: new Promise((resolve) => {
+          this.#resolveRedirectUrl = resolve;
+        }),
         // The callback is this page: a fresh visit starts the flow and the
         // provider's return lands back here to replay it. Drop any query
         // and fragment so it stays stable across the redirect.
@@ -673,19 +672,20 @@ export class AuthClient {
     this.#init();
   }
 
-  /** A signer whose windows open with `accountHint` as the hint, where it is given. */
+  /** The identity provider URL with `accountHint` as the hint, where it is given. */
+  #hintedAuthorizeUrl(accountHint: string | undefined): string | Promise<string> {
+    if (accountHint === undefined) return this.#authorizeUrl;
+    return Promise.resolve(this.#authorizeUrl).then((authorizeUrl) => {
+      const hintedUrl = new URL(authorizeUrl);
+      hintedUrl.searchParams.set('hint', accountHint);
+      return hintedUrl.toString();
+    });
+  }
+
   #createWindowSigner(accountHint: string | undefined): Signer {
-    const url =
-      accountHint === undefined
-        ? this.#authorizeUrl
-        : Promise.resolve(this.#authorizeUrl).then((authorizeUrl) => {
-            const hintedUrl = new URL(authorizeUrl);
-            hintedUrl.searchParams.set('hint', accountHint);
-            return hintedUrl.toString();
-          });
     return new Signer({
       transport: new PostMessageTransport({
-        url,
+        url: this.#hintedAuthorizeUrl(accountHint),
         windowOpenerFeatures: this.#options.windowOpenerFeatures,
       }),
       derivationOrigin: this.#derivationOrigin,
@@ -977,9 +977,11 @@ export class AuthClient {
   }
 
   #beginInteraction(): void {
-    if (this.#interactions === 0 && this.#urlTransport === undefined) {
+    if (this.#interactions === 0) {
       const accountHint = this.#accountHint();
-      if (accountHint !== this.#signerAccountHint) {
+      if (this.#resolveRedirectUrl !== undefined) {
+        this.#resolveRedirectUrl(this.#hintedAuthorizeUrl(accountHint));
+      } else if (accountHint !== this.#signerAccountHint) {
         this.#signerAccountHint = accountHint;
         this.#signer = this.#createWindowSigner(accountHint);
       }
