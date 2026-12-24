@@ -67,8 +67,7 @@ vi.mock('../../src/client/session/session-minter.ts', async () => {
   const { DelegationChain: Chain, Ed25519KeyIdentity: Key } = await import(
     '@icp-sdk/core/identity'
   );
-  const accountKey = Key.generate();
-  minted.accountKey = accountKey;
+  minted.accountKey = Key.generate();
   return {
     SessionMinter: {
       create: async (options: { canisterId?: unknown; agentOptions?: unknown }) => ({
@@ -86,7 +85,7 @@ vi.mock('../../src/client/session/session-minter.ts', async () => {
             throw new SessionGoneError();
           }
           return Chain.create(
-            accountKey,
+            minted.accountKey as SignIdentity,
             { toDer: () => appPublicKey } as unknown as PublicKey,
             new Date(Date.now() + 5 * 60 * 1000),
           );
@@ -913,13 +912,56 @@ describe('AuthClient', () => {
         hint: account,
       }),
     );
-    handleSignIn(FakeTransport.last());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
     const identity = await sibling.signIn();
 
-    const url = new URL(FakeTransport.last().options.url ?? '');
+    const url = new URL(transport.options.url ?? '');
     expect(url.searchParams.get('prompt')).toBe('none');
     expect(url.searchParams.get('hint')).toBe(account?.toText());
     expect(identity.getPrincipal().isAnonymous()).toBe(false);
+  });
+
+  it('should name the account of its own latest sign-in as the hint', async () => {
+    const client = track(new AuthClient());
+    handleSignIn(FakeTransport.last());
+    const hint = () => new URL(FakeTransport.last().options.url ?? '').searchParams.get('hint');
+    expect(hint()).toBeNull();
+
+    const first = (await client.signIn()).getPrincipal().toText();
+    await vi.waitFor(() => expect(hint()).toBe(first));
+
+    minted.accountKey = Ed25519KeyIdentity.generate();
+    const second = (await client.signIn()).getPrincipal().toText();
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(hint()).toBe(second));
+  });
+
+  it('should not replace its signer once disposed', async () => {
+    const client = track(new AuthClient());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
+
+    await client.signIn();
+    client.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(FakeTransport.last()).toBe(transport);
+  });
+
+  it('should not replace its signer when another client disposes it in the same change', async () => {
+    const stateStorage = new MemoryStateStorage();
+    const first = track(new AuthClient({ stateStorage }));
+    const second = track(new AuthClient({ stateStorage }));
+    first.subscribe(() => second.dispose());
+    const created = FakeTransport.instances.length;
+
+    stateStorage.set(SLOTS.state, {
+      principal: Principal.selfAuthenticating(new Uint8Array([1, 2, 3])),
+      expiration: BigInt(Date.now() + 60_000) * 1_000_000n,
+    });
+
+    expect(FakeTransport.instances.length).toBe(created + 1);
   });
 
   it('should pass a normalized sso search param to the transport', async () => {
@@ -3041,12 +3083,11 @@ describe('AuthClient SSO domain status', () => {
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     expect(client.getSsoStatus()?.state).toBe(state);
 
-    handleSignIn(FakeTransport.last());
+    const transport = FakeTransport.last();
+    handleSignIn(transport);
     const identity = await client.signIn();
     expect(identity.getPrincipal().isAnonymous()).toBe(false);
-    expect(FakeTransport.last().requests.some((r) => r.method === 'ii_session_delegation')).toBe(
-      true,
-    );
+    expect(transport.requests.some((r) => r.method === 'ii_session_delegation')).toBe(true);
   });
 });
 

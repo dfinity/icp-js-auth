@@ -200,12 +200,13 @@ describe('AuthClient redirect (UrlTransport) sign-in', () => {
   it('routes sign-in through the URL transport and cleans up the pending key', async () => {
     const storage = createDurableStorage();
     const client = new AuthClient({ transport: 'redirect', credentialStorage: storage });
-    handleSignIn(FakeUrlTransport.last());
+    const transport = FakeUrlTransport.last();
+    handleSignIn(transport);
 
     const identity = await client.signIn();
 
     expect(identity.getPrincipal().isAnonymous()).toBe(false);
-    expect(FakeUrlTransport.last().requests[0]?.method).toBe('ii_session_delegation');
+    expect(transport.requests[0]?.method).toBe('ii_session_delegation');
     // The flow journals values that replay across the redirect: the (unset)
     // derivation origin from construction, and the key-acquisition step, which
     // both holds the batch so the delegation isn't split off from a concurrent
@@ -284,9 +285,10 @@ describe('AuthClient redirect (UrlTransport) sign-in', () => {
     // still carries the original derivation origin.
     FakeUrlTransport.nextRespond = true;
     const client2 = new AuthClient({ transport: 'redirect', credentialStorage: storage });
-    handleSignIn(FakeUrlTransport.last());
+    const load2 = FakeUrlTransport.last();
+    handleSignIn(load2);
     await client2.signIn();
-    expect(FakeUrlTransport.last().requests[0]?.params?.icrc95DerivationOrigin).toBe(DERIVATION);
+    expect(load2.requests[0]?.params?.icrc95DerivationOrigin).toBe(DERIVATION);
     void pending1;
   });
 
@@ -314,10 +316,10 @@ describe('AuthClient redirect (UrlTransport) sign-in', () => {
     // Load 2: the signer returns; the flow replays and completes.
     FakeUrlTransport.nextRespond = true;
     const client2 = new AuthClient({ transport: 'redirect', credentialStorage: storage });
-    handleSignIn(FakeUrlTransport.last());
+    const load2 = FakeUrlTransport.last();
+    handleSignIn(load2);
     const identity = await client2.signIn();
 
-    const load2 = FakeUrlTransport.last();
     expect(identity.getPrincipal().isAnonymous()).toBe(false);
     // The delegation on the return load was requested for the SAME key that
     // load 1 generated — not a fresh one that would not match.
