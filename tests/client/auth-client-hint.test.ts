@@ -137,6 +137,7 @@ describe('AuthClient account hint', () => {
     browser.popup.close();
     for (const client of clients.splice(0)) client.dispose();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   async function signedIn(options: AuthClientCreateOptions = {}) {
@@ -273,6 +274,19 @@ describe('AuthClient account hint', () => {
     const { client } = await signedIn();
 
     await client.signOut();
+    click(() => [consent(client)]);
+
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
+  });
+
+  it('should send no hint after a sign-out that follows an expired session', async () => {
+    const { client } = await signedIn();
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 2 * 60 * 60 * 1000);
+    expect(client.getStatus().state).toBe('expired');
+
+    await client.signOut();
+    expect(client.getStatus().state).toBe('signed-out');
     click(() => [consent(client)]);
 
     expect((await browser.url()).searchParams.has('hint')).toBe(false);

@@ -593,6 +593,9 @@ export class AuthClient {
     this.#authorizeUrl = identityProviderUrl;
     this.#status = this.#readStatus();
     this.#signer = this.#createSigner();
+    // Kept from the last change: `getStatus` turns the status to expired without
+    // one, and the signer still names the account then.
+    let accountHint = this.#accountHint();
 
     // The third outside signal, and the one that is not about a moment being a
     // good one: the record can be replaced under this client — by a peer client
@@ -605,11 +608,12 @@ export class AuthClient {
       // The held answer first, then the restore, then the listeners — so a
       // listener asking who is signed in sees what it was told about, and one
       // asking for the identity waits for the restore that installs it.
-      const accountHint = this.#accountHint();
       this.#status = this.#readStatus();
+      const previousHint = accountHint;
+      accountHint = this.#accountHint();
 
       // A redirect flow in progress keeps its transport, which holds its replay.
-      if (this.#accountHint() !== accountHint) {
+      if (accountHint !== previousHint) {
         if (this.#interactions === 0) this.#replaceSigner();
         else this.#signerOutdated = this.#urlTransport === undefined;
       }
