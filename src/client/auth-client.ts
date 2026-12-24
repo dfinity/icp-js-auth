@@ -251,8 +251,11 @@ export interface AuthClientBaseOptions {
    * an answer as coming from the one named here. Inspired by OpenID Connect's
    * `login_hint`.
    *
-   * When omitted, a signed-in client sends its current account whenever it opens
-   * Internet Identity, except under {@link prompt} `'none'`.
+   * When omitted, a signed-in client sends its own account, except under
+   * {@link prompt} `'none'`. With the `'window'` {@link transport} that is the
+   * account signed in when the window opens. With `'redirect'` it is the one
+   * signed in when the client is constructed, and a flow sends it on every trip;
+   * an account signed in during the flow is for Internet Identity to remember.
    */
   hint?: Principal;
 
@@ -602,13 +605,17 @@ export class AuthClient {
     // `openid` is, means a client is configured for one authorize intent —
     // construct a separate client for a silent re-issue and for an interactive
     // sign-in. Both share this client's storage, so whichever resolves populates
-    // the same session. A client given no hint has its account added when it
-    // opens the provider, in `#withAccountHint`.
+    // the same session.
     if (options.prompt) {
       identityProviderUrl.searchParams.set('prompt', options.prompt);
     }
-    if (options.hint) {
-      identityProviderUrl.searchParams.set('hint', options.hint.toText());
+    // A redirect flow sends every trip to the URL it started with, so the
+    // account goes in here. The window transport adds it to each window instead.
+    const hint =
+      options.hint?.toText() ??
+      (options.transport === 'redirect' ? this.#accountHint() : undefined);
+    if (hint !== undefined) {
+      identityProviderUrl.searchParams.set('hint', hint);
     }
     // The store already carries the intent, so the option only has to override
     // it. Written only when true: absent is what the provider reads as "keep
@@ -627,23 +634,14 @@ export class AuthClient {
           })
         : identityProviderUrl.toString();
 
-    const { location } = globalThis;
     const transport =
       options.transport === 'redirect'
         ? new UrlTransport({
             url,
-            // Added where the page leaves, because one flow can leave more than
-            // once, and the journal sends each to the URL the first one had.
-            location: {
-              hash: location.hash,
-              pathname: location.pathname,
-              search: location.search,
-              assign: (target) => location.assign(this.#withAccountHint(target.toString())),
-            },
             // The callback is this page: a fresh visit starts the flow and the
             // provider's return lands back here to replay it. Drop any query
             // and fragment so it stays stable across the redirect.
-            callbackUrl: `${location.origin}${location.pathname}`,
+            callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
           })
         : this.#windowTransport(url);
     this.#urlTransport = transport instanceof UrlTransport ? transport : undefined;
@@ -688,12 +686,16 @@ export class AuthClient {
     }
     return {
       establishChannel: () => {
-        if (this.#accountHint() === undefined) return transport.establishChannel();
+        const hint = this.#accountHint();
+        if (hint === undefined) return transport.establishChannel();
+        const withHint = (resolved: string): string => {
+          const hinted = new URL(resolved);
+          hinted.searchParams.set('hint', hint);
+          return hinted.toString();
+        };
         return new PostMessageTransport({
           url:
-            typeof authorizeUrl === 'string'
-              ? this.#withAccountHint(authorizeUrl)
-              : authorizeUrl.then((resolved) => this.#withAccountHint(resolved)),
+            typeof authorizeUrl === 'string' ? withHint(authorizeUrl) : authorizeUrl.then(withHint),
           windowOpenerFeatures,
         }).establishChannel();
       },
@@ -706,14 +708,6 @@ export class AuthClient {
     if (hint !== undefined || prompt === 'none') return undefined;
     const status = this.#readStatus();
     return status.state === 'signed-in' ? status.principal.toText() : undefined;
-  }
-
-  #withAccountHint(authorizeUrl: string): string {
-    const hint = this.#accountHint();
-    if (hint === undefined) return authorizeUrl;
-    const url = new URL(authorizeUrl);
-    url.searchParams.set('hint', hint);
-    return url.toString();
   }
 
   /**

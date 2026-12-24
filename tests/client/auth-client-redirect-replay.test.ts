@@ -188,7 +188,7 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       };
     }
 
-    it('names the account signed in when each trip leaves', async () => {
+    it('sends none on any trip of a flow started signed out', async () => {
       const signingIn = await leave('', signInThenAsk);
       expect(signingIn.methods).toEqual(['ii_session_delegation']);
       expect(signingIn.hint).toBeNull();
@@ -196,11 +196,28 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       const asking = await leave(signingIn.returnHash, signInThenAsk);
       expect(asking.methods).toEqual(['ii-icrc3-attributes']);
       expect(asking.principal).toBeDefined();
-      expect(asking.hint).toBe(asking.principal);
+      expect(asking.hint).toBeNull();
+    });
 
-      const signingInAgain = await leave('', (client) => client.signIn());
+    it('names the account signed in at the start on every trip of a flow', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      const { principal } = await leave(signingIn.returnHash, signInThenAsk);
+      expect(principal).toBeDefined();
+      const askThenSignIn = async (client: AuthClient) => {
+        await attributes(client);
+        await client.signIn();
+      };
+
+      const asking = await leave('', askThenSignIn);
+      expect(asking.methods).toEqual(['ii-icrc3-attributes']);
+      expect(asking.hint).toBe(principal);
+
+      // Signed out by the time the page returns, as another tab can do.
+      localStorage.clear();
+      const signingInAgain = await leave(asking.returnHash, askThenSignIn);
       expect(signingInAgain.methods).toEqual(['ii_session_delegation']);
-      expect(signingInAgain.hint).toBe(asking.principal);
+      expect(signingInAgain.principal).toBeUndefined();
+      expect(signingInAgain.hint).toBe(principal);
     });
   });
 });
