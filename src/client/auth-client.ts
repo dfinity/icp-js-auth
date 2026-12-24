@@ -463,16 +463,11 @@ export class AuthClient {
   readonly #consenting = new Set<Promise<void>>();
   #stateStorage: StateStorage;
   #signer: Signer;
-  // The account hint `#signer` was created with, in window mode.
-  #signerAccountHint: string | undefined;
   // The identity provider URL without the account hint.
-  readonly #authorizeUrl: string | Promise<string>;
-  readonly #derivationOrigin: string | undefined | Promise<string | undefined>;
+  readonly #authorizeUrl: URL;
   // Set only in redirect mode, so the redirect-specific paths (nonce/key
   // journaling) can reach `memoize`. Undefined in the default 'window' mode.
   #urlTransport: UrlTransport | undefined;
-  // Set only in redirect mode: gives the transport the URL it leaves the page for.
-  #resolveRedirectUrl: ((url: string | Promise<string>) => void) | undefined;
   #options: AuthClientCreateOptions;
   #initPromise: Promise<void> | null = null;
   // Signer interactions this client has in flight. One lock covers all of them:
@@ -531,35 +526,6 @@ export class AuthClient {
       this.#unwatchActivity = watchActivity(refresh);
     }
 
-    // The third outside signal, and the one that is not about a moment being a
-    // good one: the record can be replaced under this client — by a peer client
-    // on this page sharing its stores, or by another tab — and nothing about a
-    // restore already done reflects that. Hooked whatever
-    // `disableBrowserActivity` says, because it is not a refresh: a client
-    // answering for a sign-in the record no longer names is wrong rather than
-    // stale.
-    this.#status = this.#readStatus();
-    this.#unwatchState = this.#stateStorage.subscribe(this.#slots.state, () => {
-      // The held answer first, then the restore, then the listeners — so a
-      // listener asking who is signed in sees what it was told about, and one
-      // asking for the identity waits for the restore that installs it.
-      this.#status = this.#readStatus();
-
-      // Only a change this client did not cause. A ceremony writes this record
-      // itself and installs the identity that goes with it, and a restore writes
-      // it too when what it found turns out not to be usable — reacting to
-      // either would re-hydrate mid-ceremony, when the app slot still holds the
-      // previous account's credential. The same reason the foreground refresh
-      // stands down for a ceremony.
-      //
-      // What this gives up is a peer's change arriving during our own restore,
-      // which the next change reports.
-      if (this.#interactions === 0 && !this.#restoring && !this.#disposed) {
-        this.#restoreAgain();
-      }
-
-      for (const listener of [...this.#listeners]) listener();
-    });
     if (options.openIdProvider !== undefined && options.ssoDomain !== undefined) {
       throw new Error('openIdProvider and ssoDomain are mutually exclusive');
     }
@@ -606,9 +572,6 @@ export class AuthClient {
     if (options.prompt) {
       identityProviderUrl.searchParams.set('prompt', options.prompt);
     }
-    if (options.hint !== undefined) {
-      identityProviderUrl.searchParams.set('hint', options.hint.toText());
-    }
     // The store already carries the intent, so the option only has to override
     // it. Written only when true: absent is what the provider reads as "keep
     // nothing", and an explicit `false` would say the same thing louder.
@@ -616,27 +579,84 @@ export class AuthClient {
       identityProviderUrl.searchParams.set('resumable', 'true');
     }
 
-    // An SSO client reading its derivation origin from the file has an authorize
-    // URL only once the read is done, which the transport waits for.
-    let resolveAuthorizeUrl: ((authorizeUrl: string) => void) | undefined;
+    this.#authorizeUrl = identityProviderUrl;
+    this.#status = this.#readStatus();
+    this.#signer = this.#createSigner();
+
+    // The third outside signal, and the one that is not about a moment being a
+    // good one: the record can be replaced under this client — by a peer client
+    // on this page sharing its stores, or by another tab — and nothing about a
+    // restore already done reflects that. Hooked whatever
+    // `disableBrowserActivity` says, because it is not a refresh: a client
+    // answering for a sign-in the record no longer names is wrong rather than
+    // stale.
+    this.#unwatchState = this.#stateStorage.subscribe(this.#slots.state, () => {
+      // The held answer first, then the restore, then the listeners — so a
+      // listener asking who is signed in sees what it was told about, and one
+      // asking for the identity waits for the restore that installs it.
+      const accountHint = this.#accountHint();
+      this.#status = this.#readStatus();
+
+      // A redirect flow in progress keeps its transport, which holds its replay.
+      if (
+        this.#accountHint() !== accountHint &&
+        (this.#interactions === 0 || this.#urlTransport === undefined)
+      ) {
+        this.#signer = this.#createSigner();
+      }
+
+      // Only a change this client did not cause. A ceremony writes this record
+      // itself and installs the identity that goes with it, and a restore writes
+      // it too when what it found turns out not to be usable — reacting to
+      // either would re-hydrate mid-ceremony, when the app slot still holds the
+      // previous account's credential. The same reason the foreground refresh
+      // stands down for a ceremony.
+      //
+      // What this gives up is a peer's change arriving during our own restore,
+      // which the next change reports.
+      if (this.#interactions === 0 && !this.#restoring && !this.#disposed) {
+        this.#restoreAgain();
+      }
+
+      for (const listener of [...this.#listeners]) listener();
+    });
+
+    // Eagerly start restoring a previous session from storage.
+    // The result is awaited in getIdentity() before returning.
+    this.#init();
+  }
+
+  /** A signer whose transport opens the identity provider with the account hint. */
+  #createSigner(): Signer {
+    const options = this.#options;
+    const authorizeUrl = new URL(this.#authorizeUrl);
+    const accountHint = this.#accountHint();
+    if (accountHint !== undefined) authorizeUrl.searchParams.set('hint', accountHint);
+
+    // An SSO client also names the derivation origin it reads from the file.
     const url =
       options.ssoDomain !== undefined && options.derivationOrigin === undefined
-        ? new Promise<string>((resolve) => {
-            resolveAuthorizeUrl = resolve;
-          })
-        : identityProviderUrl.toString();
+        ? Promise.resolve()
+            .then(() => derivationOrigin)
+            .then((declaredOrigin) => {
+              if (declaredOrigin !== undefined) {
+                authorizeUrl.searchParams.set('derivationOrigin', declaredOrigin);
+              }
+              return authorizeUrl.toString();
+            })
+        : authorizeUrl.toString();
 
-    if (options.transport === 'redirect') {
-      this.#urlTransport = new UrlTransport({
-        url: new Promise((resolve) => {
-          this.#resolveRedirectUrl = resolve;
-        }),
-        // The callback is this page: a fresh visit starts the flow and the
-        // provider's return lands back here to replay it. Drop any query
-        // and fragment so it stays stable across the redirect.
-        callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
-      });
-    }
+    const transport =
+      options.transport === 'redirect'
+        ? new UrlTransport({
+            url,
+            // The callback is this page: a fresh visit starts the flow and the
+            // provider's return lands back here to replay it. Drop any query
+            // and fragment so it stays stable across the redirect.
+            callbackUrl: `${globalThis.location.origin}${globalThis.location.pathname}`,
+          })
+        : new PostMessageTransport({ url, windowOpenerFeatures: options.windowOpenerFeatures });
+    this.#urlTransport = transport instanceof UrlTransport ? transport : undefined;
 
     // Journal the derivation origin so it survives the top-level redirect: the
     // return load reconstructs this client from a query-less callback URL, so
@@ -648,55 +668,16 @@ export class AuthClient {
       options.derivationOrigin !== undefined
         ? this.memoize(() => options.derivationOrigin?.toString())
         : this.memoize(() => readDeclaredDerivationOrigin());
-    if (resolveAuthorizeUrl !== undefined) {
-      const resolve = resolveAuthorizeUrl;
-      void Promise.resolve(derivationOrigin).then((declaredOrigin) => {
-        if (declaredOrigin !== undefined) {
-          identityProviderUrl.searchParams.set('derivationOrigin', declaredOrigin);
-        }
-        resolve(identityProviderUrl.toString());
-      });
-    }
 
-    this.#authorizeUrl = url;
-    this.#derivationOrigin = derivationOrigin;
-    if (this.#urlTransport !== undefined) {
-      this.#signer = new Signer({ transport: this.#urlTransport, derivationOrigin });
-    } else {
-      this.#signerAccountHint = this.#accountHint();
-      this.#signer = this.#createWindowSigner(this.#signerAccountHint);
-    }
-
-    // Eagerly start restoring a previous session from storage.
-    // The result is awaited in getIdentity() before returning.
-    this.#init();
+    return new Signer({ transport, derivationOrigin });
   }
 
-  /** The identity provider URL with `accountHint` as the hint, where it is given. */
-  #hintedAuthorizeUrl(accountHint: string | undefined): string | Promise<string> {
-    if (accountHint === undefined) return this.#authorizeUrl;
-    return Promise.resolve(this.#authorizeUrl).then((authorizeUrl) => {
-      const hintedUrl = new URL(authorizeUrl);
-      hintedUrl.searchParams.set('hint', accountHint);
-      return hintedUrl.toString();
-    });
-  }
-
-  #createWindowSigner(accountHint: string | undefined): Signer {
-    return new Signer({
-      transport: new PostMessageTransport({
-        url: this.#hintedAuthorizeUrl(accountHint),
-        windowOpenerFeatures: this.#options.windowOpenerFeatures,
-      }),
-      derivationOrigin: this.#derivationOrigin,
-    });
-  }
-
-  /** The signed-in account, unless the application set a hint or `prompt: 'none'`. */
+  /** The `hint` option, or else the signed-in account, except under `prompt: 'none'`. */
   #accountHint(): string | undefined {
     const { hint, prompt } = this.#options;
-    if (hint !== undefined || prompt === 'none') return undefined;
-    const status = this.#readStatus();
+    if (hint !== undefined) return hint.toText();
+    if (prompt === 'none') return undefined;
+    const status = this.#status;
     return status.state === 'signed-in' ? status.principal.toText() : undefined;
   }
 
@@ -977,15 +958,6 @@ export class AuthClient {
   }
 
   #beginInteraction(): void {
-    if (this.#interactions === 0) {
-      const accountHint = this.#accountHint();
-      if (this.#resolveRedirectUrl !== undefined) {
-        this.#resolveRedirectUrl(this.#hintedAuthorizeUrl(accountHint));
-      } else if (accountHint !== this.#signerAccountHint) {
-        this.#signerAccountHint = accountHint;
-        this.#signer = this.#createWindowSigner(accountHint);
-      }
-    }
     this.#interactions += 1;
   }
 
@@ -1000,6 +972,7 @@ export class AuthClient {
   #takeChannelLock(): void {
     if (this.#channelLock === undefined) {
       const lock = stealLock(CHANNEL_LOCK);
+      const signer = this.#signer;
       // Whoever took the channel has already renavigated the window this one was
       // talking to, so its requests will never be answered. Closing it is what
       // turns waiting forever into failing, and it releases the window for the
@@ -1007,7 +980,7 @@ export class AuthClient {
       lock.stolen.addEventListener(
         'abort',
         () => {
-          void this.#signer.closeChannel().catch(() => undefined);
+          void signer.closeChannel().catch(() => undefined);
         },
         { once: true },
       );

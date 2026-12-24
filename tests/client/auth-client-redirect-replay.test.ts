@@ -224,6 +224,7 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       const asking = await leave('', async (client) => {
         expect(client.isAuthenticated()).toBe(false);
         for (const [key, value] of records) localStorage.setItem(key, value);
+        globalThis.dispatchEvent(new StorageEvent('storage'));
         await attributes(client);
       });
       expect(asking.methods).toEqual(['ii-icrc3-attributes']);
