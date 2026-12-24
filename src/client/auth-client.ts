@@ -1953,6 +1953,11 @@ export class AuthClient {
    * earlier results), and keep the result JSON-serializable, since the journal
    * is JSON.
    *
+   * To try again on the same page after `signIn` failed with
+   * `DerivationOriginNotDeclaredError`, call only `signIn` again, or reload the
+   * page. Calling `memoize` again there adds steps that the return load doesn't
+   * run.
+   *
    * In `'window'` mode there is no redirect, so this simply runs `produce` and
    * returns its result without persisting anything.
    *
