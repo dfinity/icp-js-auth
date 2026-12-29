@@ -248,8 +248,8 @@ export interface AuthClientBaseOptions {
 
   /**
    * The account to open Internet Identity on, or to re-issue for under
-   * {@link prompt} `'none'`. Defaults to the signed-in account, except under
-   * `'none'`.
+   * {@link prompt} `'none'`. Defaults to the signed-in account, also once its
+   * session has expired, except under `'none'`.
    *
    * Sent as text in a `hint` query param on the authorize URL. Inspired by
    * OpenID Connect's `login_hint`.
@@ -593,8 +593,6 @@ export class AuthClient {
     this.#authorizeUrl = identityProviderUrl;
     this.#status = this.#readStatus();
     this.#signer = this.#createSigner();
-    // Kept from the last change: `getStatus` turns the status to expired without
-    // one, and the signer still names the account then.
     let accountHint = this.#accountHint();
 
     // The third outside signal, and the one that is not about a moment being a
@@ -696,13 +694,16 @@ export class AuthClient {
     this.#signer = this.#createSigner();
   }
 
-  /** The `hint` option, or else the signed-in account, except under `prompt: 'none'`. */
+  /**
+   * The `hint` option, or else the account this origin signed in with, expired or
+   * not, except under `prompt: 'none'`.
+   */
   #accountHint(): string | undefined {
     const { hint, prompt } = this.#options;
     if (hint !== undefined) return hint.toText();
     if (prompt === 'none') return undefined;
-    const status = this.#status;
-    return status.state === 'signed-in' ? status.principal.toText() : undefined;
+    const record = this.#stateStorage.get(this.#slots.state);
+    return record?.held ? record.principal.toText() : undefined;
   }
 
   /**

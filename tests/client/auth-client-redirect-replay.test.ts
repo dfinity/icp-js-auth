@@ -198,6 +198,26 @@ describe('AuthClient redirect replay (real UrlTransport)', () => {
       expect(asking.hint).toBe(principal);
     });
 
+    it('names the account of an expired session on every trip of a flow', async () => {
+      const signingIn = await leave('', signInThenAsk);
+      const { principal } = await leave(signingIn.returnHash, signInThenAsk);
+      expect(principal).toBeDefined();
+      for (const [key, value] of Object.entries({ ...localStorage })) {
+        if (value.startsWith(`${principal}|`)) localStorage.setItem(key, `${principal}|1`);
+      }
+
+      const signingInAgain = await leave('', async (client) => {
+        expect(client.getStatus().state).toBe('expired');
+        await signInThenAsk(client);
+      });
+      expect(signingInAgain.methods).toEqual(['ii_session_delegation']);
+      expect(signingInAgain.hint).toBe(principal);
+
+      const asking = await leave(signingInAgain.returnHash, signInThenAsk);
+      expect(asking.methods).toEqual(['ii-icrc3-attributes']);
+      expect(asking.hint).toBe(principal);
+    });
+
     it('names the account signed in at the start on every trip of a flow', async () => {
       const signingIn = await leave('', signInThenAsk);
       const { principal } = await leave(signingIn.returnHash, signInThenAsk);

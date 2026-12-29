@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthClient, type AuthClientCreateOptions } from '../../src/client/auth-client.ts';
 import { MemoryCredentialStorage } from '../../src/client/credentials/memory-credential-storage.ts';
 import { slotsFor } from '../../src/client/slots.ts';
+import { CookieStateStorage } from '../../src/client/state/cookie-state-storage.ts';
 import { MemoryStateStorage } from '../../src/client/state/memory-state-storage.ts';
 import { answer, type Request } from './signer-answer.ts';
 
@@ -210,18 +211,103 @@ describe('AuthClient account hint', () => {
     expect((await browser.url()).searchParams.has('hint')).toBe(false);
   });
 
-  it.each([
-    ['expired', { expiration: 1n, held: true }],
-    ['signed-in-elsewhere', { expiration: inAnHour(), held: false }],
-  ])('should send no hint where the sign-in is %s', async (state, record) => {
-    const { client, stateStorage, principal } = await signedIn();
-    vi.spyOn(stateStorage, 'get').mockReturnValue({ principal, ...record });
-    stateStorage.set(SLOTS.state, { principal, expiration: record.expiration });
-    expect(client.getStatus().state).toBe(state);
+  /** A client created where the stored session has already expired. */
+  async function expired(options: AuthClientCreateOptions = {}) {
+    const stateStorage = options.stateStorage ?? new MemoryStateStorage();
+    const principal = principalOf(account.key as SignIdentity);
+    stateStorage.set(SLOTS.state, { principal, expiration: 1n });
+    const client = new AuthClient({
+      ...options,
+      credentialStorage: new MemoryCredentialStorage(),
+      stateStorage,
+    });
+    clients.push(client);
+    await client.ready();
+    expect(client.getStatus().state).toBe('expired');
+    return { client, principal };
+  }
+
+  it.each<[string, (client: AuthClient) => Promise<unknown>]>([
+    ['a sign-in', (client) => client.signIn()],
+    ['a notification consent', consent],
+    ['an attribute request', attributes],
+  ])('should name the account of a session that had expired on load for %s', async (_name, ask) => {
+    const { client, principal } = await expired();
+
+    click(() => [ask(client)]);
+
+    expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
+  });
+
+  it('should add no hint of its own for an expired session under prompt none', async () => {
+    const { client } = await expired({ prompt: 'none' });
 
     click(() => [client.signIn()]);
 
     expect((await browser.url()).searchParams.has('hint')).toBe(false);
+  });
+
+  it('should send no hint after a sign-out of a session that had expired on load', async () => {
+    const { client } = await expired();
+
+    await client.signOut();
+    expect(client.getStatus().state).toBe('signed-out');
+    click(() => [client.signIn()]);
+
+    expect((await browser.url()).searchParams.has('hint')).toBe(false);
+  });
+
+  it('should keep the hint when the session is ended while the client is open', async () => {
+    const { client, stateStorage, principal } = await signedIn();
+
+    stateStorage.set(SLOTS.state, { principal, expiration: 1n });
+    expect(client.getStatus().state).toBe('expired');
+    click(() => [client.signIn()]);
+
+    expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
+  });
+
+  describe('where sibling subdomains share the sign-in', () => {
+    let stateStorage: CookieStateStorage;
+
+    beforeEach(() => {
+      stateStorage = new CookieStateStorage({ domain: 'localhost' });
+    });
+
+    afterEach(() => {
+      stateStorage.remove(SLOTS.state);
+    });
+
+    it.each([
+      ['signed-in-elsewhere', inAnHour()],
+      ['expired', 1n],
+    ])(
+      'should send no hint for a sign-in made only on a sibling that is %s',
+      async (state, expiration) => {
+        const principal = principalOf(account.key as SignIdentity);
+        stateStorage.set(SLOTS.state, { principal, expiration });
+        localStorage.clear();
+        const client = new AuthClient({
+          credentialStorage: new MemoryCredentialStorage(),
+          stateStorage,
+        });
+        clients.push(client);
+        await client.ready();
+        expect(client.getStatus().state).toBe(state);
+
+        click(() => [client.signIn()]);
+
+        expect((await browser.url()).searchParams.has('hint')).toBe(false);
+      },
+    );
+
+    it('should name the account of an expired session this origin signed in to', async () => {
+      const { client, principal } = await expired({ stateStorage });
+
+      click(() => [client.signIn()]);
+
+      expect((await browser.url()).searchParams.get('hint')).toBe(principal.toText());
+    });
   });
 
   it('should add no hint of its own under prompt none', async () => {
