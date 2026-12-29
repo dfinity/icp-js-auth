@@ -58,19 +58,30 @@ export class FakeTransport implements Transport {
     this.#handlers.push(handler);
   }
 
+  /**
+   * This transport's handlers, or those of the latest one before it that has
+   * any: a client can open a window with a transport it creates then, which no
+   * test has had a chance to register handlers on.
+   */
+  #answering(): RequestHandler[] {
+    const earlier = FakeTransport.instances.slice(0, FakeTransport.instances.indexOf(this) + 1);
+    const answering = earlier.findLast((transport) => transport.#handlers.length > 0) ?? this;
+    return answering.#handlers;
+  }
+
   async establishChannel(): Promise<Channel> {
-    return new FakeChannel(this.#handlers, this.requests);
+    return new FakeChannel(() => this.#answering(), this.requests);
   }
 }
 
 class FakeChannel implements Channel {
   closed = false;
-  readonly #handlers: RequestHandler[];
+  readonly #handlers: () => RequestHandler[];
   readonly #requests: JsonRpcRequest[];
   readonly #responseListeners = new Set<(response: JsonRpcResponse) => void>();
   readonly #closeListeners = new Set<() => void>();
 
-  constructor(handlers: RequestHandler[], requests: JsonRpcRequest[]) {
+  constructor(handlers: () => RequestHandler[], requests: JsonRpcRequest[]) {
     this.#handlers = handlers;
     this.#requests = requests;
   }
@@ -103,7 +114,7 @@ class FakeChannel implements Channel {
     // correlation wait and fail via test timeout — the same as against a real
     // signer.
     if (request.id === undefined || request.id === null) return;
-    for (const handler of this.#handlers) {
+    for (const handler of this.#handlers()) {
       const response = await handler(request);
       if (response === undefined) continue;
       for (const listener of this.#responseListeners) listener(response);
